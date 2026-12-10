@@ -63,6 +63,16 @@ function AnnouncementIcon({ className }: IconProps) {
   );
 }
 
+function FaireIcon({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" strokeWidth="1.75" stroke="currentColor" className={className}>
+      <path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5Z" strokeLinejoin="round" />
+      <path d="M4 7.5 12 12l8-4.5M12 12v9" strokeLinejoin="round" />
+      <path d="M8 5.3 16 9.8" strokeLinecap="round" />
+    </svg>
+  );
+}
+
 function TeamIcon({ className }: IconProps) {
   return (
     <svg viewBox="0 0 24 24" fill="none" strokeWidth="1.75" stroke="currentColor" className={className}>
@@ -101,6 +111,7 @@ const NAV_LINKS = [
   { href: "/eod", Icon: EodIcon },
   { href: "/tasks", Icon: TasksIcon },
   { href: "/announcements", Icon: AnnouncementIcon },
+  { href: "/faire", Icon: FaireIcon },
 ] as const;
 
 const TAB_LINKS = [
@@ -110,6 +121,7 @@ const TAB_LINKS = [
   { href: "/eod", Icon: EodIcon },
   { href: "/tasks", Icon: TasksIcon },
   { href: "/announcements", Icon: AnnouncementIcon },
+  { href: "/faire", Icon: FaireIcon },
 ] as const;
 
 const NAV_COPY = {
@@ -119,6 +131,7 @@ const NAV_COPY = {
   "/eod": { EN: "End of Day", ES: "Fin del Día" },
   "/tasks": { EN: "Tasks", ES: "Tareas" },
   "/announcements": { EN: "Announcements", ES: "Anuncios" },
+  "/faire": { EN: "Faire Requests", ES: "Pedidos Faire" },
 } as const;
 
 const TAB_COPY = {
@@ -128,6 +141,7 @@ const TAB_COPY = {
   "/eod": { EN: "EOD", ES: "Cierre" },
   "/tasks": { EN: "Tasks", ES: "Tareas" },
   "/announcements": { EN: "News", ES: "Noticias" },
+  "/faire": { EN: "Faire", ES: "Faire" },
 } as const;
 
 const MISC_COPY = {

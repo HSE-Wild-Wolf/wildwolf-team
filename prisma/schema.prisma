@@ -35,6 +35,8 @@ model User {
   eodReports        EndOfDayReport[]
   warehouseReports  WarehouseReport[]
   timeOffRequests   TimeOffRequest[]
+  faireRequestsMade      FaireRequestItem[] @relation("FaireRequestRequestedBy")
+  faireRequestsFulfilled FaireRequestItem[] @relation("FaireRequestFulfilledBy")
   pushSubscriptions PushSubscription[]
   tasksAssigned     Task[]             @relation("TaskAssignedTo")
   tasksCreated      Task[]             @relation("TaskAssignedBy")
@@ -348,4 +350,40 @@ model SpecialProject {
 
   @@index([userId])
   @@index([status])
+}
+
+// Catalog of SKUs sold through Faire (wholesale). Admin-managed -- set up
+// once, then referenced by day-to-day FaireRequestItem entries. Deactivate
+// rather than delete so past requests keep their product name/SKU intact.
+model FaireProduct {
+  id        String   @id @default(cuid())
+  sku       String   @unique
+  name      String
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  requests FaireRequestItem[]
+}
+
+// A day-to-day "what's needed for Faire today" line item -- anyone signed
+// in can add one (pick a product + quantity) or check one off once it's
+// packed. Grouped by date on the Faire page, not a single daily document,
+// since items get added and fulfilled throughout the day.
+model FaireRequestItem {
+  id            String       @id @default(cuid())
+  date          DateTime     @default(now())
+  productId     String
+  product       FaireProduct @relation(fields: [productId], references: [id])
+  quantity      Int
+  notes         String?
+  fulfilled     Boolean      @default(false)
+  fulfilledById String?
+  fulfilledBy   User?        @relation("FaireRequestFulfilledBy", fields: [fulfilledById], references: [id])
+  fulfilledAt   DateTime?
+  requestedById String
+  requestedBy   User         @relation("FaireRequestRequestedBy", fields: [requestedById], references: [id])
+  createdAt     DateTime     @default(now())
+
+  @@index([date])
+  @@index([productId])
 }
