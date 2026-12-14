@@ -1,0 +1,112 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { PGlite } from '@electric-sql/pglite';
+import bcrypt from 'bcryptjs';
+import type { Pool } from 'pg';
+import { handleAi, installAiTestPool } from '../lib/ww-ai-service';
+import { digest, CHUNK_BYTES, sortoutMeasurement, disposition, easternDay, validMedia } from '../lib/ww-ai-rules';
+
+test('weights, safety holds and Eastern reporting days',()=>{
+  assert.deepEqual(sortoutMeasurement('0.3','0.1','kg',true),{gross:0.3,tare:0.1,net:0.2,unit:'kg',confirmed:true});
+  assert.equal(sortoutMeasurement('3','0','kg',false).confirmed,false);
+  assert.deepEqual(sortoutMeasurement('','',null,false),{gross:null,tare:null,net:null,unit:null,confirmed:false});
+  assert.throws(()=>sortoutMeasurement(2,3,'kg',true));
+  assert.throws(()=>sortoutMeasurement(3,'','kg',true));
+  assert.throws(()=>sortoutMeasurement(3,0,'lbs',true));
+  assert.throws(()=>sortoutMeasurement('','',null,true));
+  for(const reason of ['mold','potential contamination','moho','plagas','material extraño','glass'])assert.equal(disposition(reason),'safety_hold');
+  assert.equal(disposition('too thin'),'review');
+  assert.deepEqual(easternDay('2026-12-14'),{start:'2026-12-14T05:00:00.000Z',end:'2026-12-15T05:00:00.000Z'});
+  assert.deepEqual(easternDay('2026-06-14'),{start:'2026-06-14T04:00:00.000Z',end:'2026-06-15T04:00:00.000Z'});
+  assert.equal(Date.parse(easternDay('2026-03-08').end)-Date.parse(easternDay('2026-03-08').start),23*3600000);
+  assert.equal(Date.parse(easternDay('2026-11-01').end)-Date.parse(easternDay('2026-11-01').start),25*3600000);
+  assert.equal(validMedia('photo','image/jpeg',Buffer.from('<html>bad</html>')),false);
+});
+
+test('authenticated evidence lifecycle, isolation, retries, immutable originals and sort-out drafts',async()=>{
+  Object.assign(process.env,{NODE_ENV:'test',SESSION_SECRET:'local-test-salt-only',WW_AI_OPS_READ_KEY:'test-read-key',WW_AI_PROXY_SECRET:'local-test-proxy-only'});
+  const db=new PGlite();
+  await db.exec('CREATE TABLE "User" (id text PRIMARY KEY,name text,role text,"preferredLang" text,"pinHash" text,active boolean); CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
+  await db.exec(await readFile(new URL('../prisma/migrations/20261214000000_work_order_evidence/migration.sql',import.meta.url),'utf8'));
+  const hash=await bcrypt.hash('8765',4);
+  await db.query('INSERT INTO "User" VALUES ($1,$2,$3,$4,$5,true),($6,$7,$8,$9,$5,true),($10,$11,$12,$13,null,true)',
+    ['admin','Verification Admin','ADMIN','EN',hash,'employee','Verification Employee','EMPLOYEE','ES','nopin','No PIN Profile','ADMIN','EN']);
+  const query=async(sql:string,args:unknown[]=[])=>{const r=await db.query(sql,args);return {rows:r.rows,rowCount:r.affectedRows || r.rows.length};};
+  const adapter={query,connect:async()=>({query,release(){}})};
+  installAiTestPool(adapter as unknown as Pool);
+  const sourceCalls:string[]=[];
+  const originalFetch=globalThis.fetch;
+  globalThis.fetch=async(input,init)=>{
+    sourceCalls.push(init?.method || 'GET');assert.equal(init?.method,'GET','Ops adapter must never mutate source records');
+    const u=new URL(String(input));const table=u.pathname.split('/').at(-1);
+    let data:unknown=[];
+    if(table==='work_orders'){
+      const id=u.searchParams.get('id')?.slice(3);
+      if(id==='wo-a'||id==='wo-b')data=[{id,wo_id:id==='wo-a'?'WW-A':'WW-B',sku_id:'sku-a',qty:200,qty_done:0,status:'active',assign:'Susy'}];
+    }
+    if(table==='skus')data=[{id:'sku-a',code:'12-BULLY-8OZ',name:'12 inch Bully Sticks 8 oz',container:'Bag'}];
+    return new Response(JSON.stringify(data),{headers:{'content-type':'application/json'}});
+  };
+  const call=async(op:string,body?:unknown,cookie='',params:Record<string,string>={},headers:Record<string,string>={})=>{
+    const r=await handleAi(new Request('http://localhost:3000/api/wild-wolf-ai?'+new URLSearchParams({op,...params}),{
+      method:body===undefined?'GET':'POST',headers:{origin:'http://localhost:3000',cookie,...headers,...(body===undefined?{}:{'content-type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body)}));
+    return r;
+  };
+  try{
+    assert.equal((await call('session')).status,401);
+    assert.equal((await call('manifest',{},'',{}, {origin:'https://attacker.example'})).status,403);
+    assert.equal((await call('health',undefined,'',{}, {'x-ww-ai-proxy':'wrong'})).status,403);
+    assert.equal((await call('login',{name:'No PIN Profile',pin:'8765'})).status,401);
+    const signed=await call('login',{name:'Verification Admin',pin:'8765'});
+    assert.equal(signed.status,200);const admin=signed.headers.get('set-cookie')!.split(';')[0];
+    assert.match(signed.headers.get('set-cookie')!,/HttpOnly; Secure; SameSite=Strict/);
+    const signedEmployee=await call('login',{name:'Verification Employee',pin:'8765'});
+    assert.equal(signedEmployee.status,200);const employee=signedEmployee.headers.get('set-cookie')!.split(';')[0];
+    assert.equal((await call('report',undefined,employee)).status,403);
+    assert.equal((await call('context',undefined,admin,{entityId:'not-real'})).status,404);
+    const id=randomUUID();const bytes=Buffer.alloc(CHUNK_BYTES+20,17);bytes[0]=255;bytes[1]=216;bytes[2]=255;
+    const manifest={id,entityType:'work_order',entityId:'wo-a',mediaType:'photo',mime:'image/jpeg',name:'verification.jpg',bytes:bytes.length,sha256:digest(bytes),note:'',isTest:true};
+    assert.equal((await call('manifest',manifest,employee)).status,403);
+    assert.equal((await call('manifest',manifest,admin)).status,200);
+    assert.equal((await call('manifest',{...manifest,entityId:'wo-b'},admin)).status,409);
+    assert.equal((await call('chunk',{id,seq:0,data:bytes.subarray(0,CHUNK_BYTES).toString('base64')},employee)).status,403);
+    assert.equal((await call('finalize',{id},admin)).status,409);
+    for(let seq=0;seq<2;seq++){
+      const body={id,seq,data:bytes.subarray(seq*CHUNK_BYTES,(seq+1)*CHUNK_BYTES).toString('base64')};
+      assert.equal((await call('chunk',body,admin)).status,200);
+      assert.equal((await call('chunk',body,admin)).status,200,'identical chunk retry is a no-op');
+    }
+    const wrong=Buffer.alloc(CHUNK_BYTES,0);
+    assert.equal((await call('chunk',{id,seq:0,data:wrong.toString('base64')},admin)).status,409);
+    assert.equal((await call('finalize',{id},admin)).status,200);
+    assert.equal((await call('finalize',{id},admin)).status,200);
+    assert.equal((await db.query<{n:number}>('SELECT count(*)::int n FROM ww_ai_chunks WHERE evidence_id=$1',[id])).rows[0].n,2);
+    const resumed=await (await call('manifest',manifest,admin)).json();assert.equal(resumed.status,'uploaded');assert.deepEqual(resumed.uploadedChunks,[0,1]);
+    const a=await (await call('list',undefined,employee,{entityType:'work_order',entityId:'wo-a'})).json();
+    const b=await (await call('list',undefined,employee,{entityType:'work_order',entityId:'wo-b'})).json();
+    assert.equal(a.evidence.length,1);assert.equal(b.evidence.length,0,'two work orders never share evidence');
+    const retrieved=await call('media',undefined,employee,{id},{range:'bytes=0-1023'});
+    assert.equal(retrieved.status,206);assert.equal(retrieved.headers.get('content-range'),`bytes 0-1023/${bytes.length}`);
+    assert.deepEqual(Buffer.from(await retrieved.arrayBuffer()),bytes.subarray(0,1024));
+    assert.equal((await call('media',undefined,'',{id})).status,401);
+    assert.equal((await call('media',undefined,admin,{id},{range:'bytes=9999999-'})).status,416);
+    const sort={id:randomUUID(),workOrderId:'wo-a',gross:3.5,tare:0.5,unit:'kg',measurementConfirmed:false,reason:'too thin',evidenceIds:[id],isTest:true};
+    assert.equal((await call('sortout',{...sort,workOrderId:'wo-b'},admin)).status,400);
+    const saved=await (await call('sortout',sort,admin)).json();assert.equal(saved.inventoryPosted,false);assert.equal(saved.measurement.confirmed,false);assert.equal(saved.measurement.net,3);
+    assert.equal((await call('sortout',sort,admin)).status,200,'sort-out duplicate is a no-op');
+    assert.equal((await call('sortout',{...sort,gross:4,tare:1},admin)).status,409,'even the same net must not hide different gross/tare');
+    const safety=await (await call('sortout',{...sort,id:randomUUID(),reason:'moho',measurementConfirmed:true},admin)).json();assert.equal(safety.disposition,'safety_hold');
+    assert.equal((await db.query<{n:number}>('SELECT count(*)::int n FROM ww_ai_outcomes')).rows[0].n,0,'test records never change real work-order reconciliation');
+    const report=await (await call('report',undefined,admin,{date:new Date().toISOString().slice(0,10)})).json();
+    assert.deepEqual(report.evidence,[]);assert.deepEqual(report.sortouts,[]);assert.equal(report.supplierSortoutRates,null);
+    await assert.rejects(db.query("INSERT INTO ww_ai_sortouts(id,work_order_id,actor_id,gross,tare,net,unit,measurement_confirmed) VALUES($1,'wo-a','admin',3,null,null,'kg',true)",[randomUUID()]));
+    await assert.rejects(db.query("INSERT INTO ww_ai_sortouts(id,work_order_id,actor_id,gross,tare,net,unit) VALUES($1,'wo-a','admin',3,1,3,'kg')",[randomUUID()]));
+    for(let i=0;i<5;i++)assert.equal((await call('login',{name:'Verification Employee',pin:'0000'})).status,401);
+    assert.equal((await call('login',{name:'Verification Employee',pin:'0000'})).status,429);
+    await db.query('UPDATE "User" SET active=false WHERE id=$1',['employee']);
+    assert.equal((await call('session',undefined,employee)).status,401,'deactivation invalidates an existing session');
+    assert.ok(sourceCalls.length>0);assert.ok(sourceCalls.every(m=>m==='GET'));
+  } finally { globalThis.fetch=originalFetch;await db.close(); }
+});
