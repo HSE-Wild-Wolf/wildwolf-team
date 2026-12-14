@@ -40,13 +40,13 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
   const adapter={query,connect:async()=>({query,release(){}})};
   installAiTestPool(adapter as unknown as Pool);
   const sourceCalls:string[]=[];
-  let asrCalls=0,analysisCalls=0,failAnalysis=true;
+  let asrCalls=0,analysisCalls=0,failAnalysis=true,failAsr=false;
   const interpretation={language:'mixed',managementTranslation:'Two hundred bags; about three kilograms sorted out.',summary:'Test observation',employeeReply:'Guardado para revisión.',quantities:[{value:3,unit:'kg',sourceText:'about three kilos',kind:'sorted_weight',approximate:true,requiresConfirmation:true}],sortoutReasons:['too thin'],qualityConcerns:[],positiveFeedback:[],safetyConcern:false};
   const originalFetch=globalThis.fetch;
   globalThis.fetch=async(input,init)=>{
     if(String(input).startsWith('https://api.openai.com/')){
       assert.equal(init?.method,'POST');
-      if(String(input).endsWith('audio/transcriptions')){asrCalls++;return Response.json({text:'Terminamos two hundred bags. Separamos about three kilos.'});}
+      if(String(input).endsWith('audio/transcriptions')){asrCalls++;return failAsr?Response.json({error:{code:'credit_balance_exhausted'}},{status:429}):Response.json({text:'Terminamos two hundred bags. Separamos about three kilos.'});}
       analysisCalls++;if(failAnalysis)return Response.json({error:{code:'insufficient_quota'}},{status:429});
       const payload=JSON.parse(String(init?.body));assert.equal(payload.store,false);
       assert.match(payload.instructions,/NO inventory-writing/);
@@ -123,6 +123,15 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     assert.equal((await call('assist',question,admin)).status,200);assert.equal(analysisCalls,questionCalls,'same question retry does not bill twice');
     assert.equal((await call('assist',{...question,entityId:'wo-b'},admin)).status,409);
     assert.equal((await (await call('chat',undefined,admin,{entityType:'work_order',entityId:'wo-b'})).json()).messages.length,0);
+    const videoId=randomUUID(),video=Buffer.from('0000ftypisom0000synthetic video'),frameBytes=Buffer.from([255,216,255,0,0]);
+    assert.equal((await call('manifest',{...manifest,id:videoId,mediaType:'video',mime:'video/mp4',name:'test.mp4',bytes:video.length,sha256:digest(video)},admin)).status,200);
+    assert.equal((await call('chunk',{id:videoId,seq:0,data:video.toString('base64')},admin)).status,200);
+    assert.equal((await call('finalize',{id:videoId},admin)).status,200);
+    assert.equal((await call('frame',{id:videoId,seq:0,data:frameBytes.toString('base64')},admin)).status,200);
+    failAsr=true;assert.equal((await call('process',{id:videoId},admin)).status,200);
+    const warned=(await db.query<{processing_error:string}>('SELECT processing_error FROM ww_ai_evidence WHERE id=$1',[videoId])).rows[0];assert.match(warned.processing_error,/Audio transcription unavailable/);
+    failAsr=false;const beforeRetry=asrCalls;assert.equal((await call('process',{id:videoId},admin)).status,200);assert.equal(asrCalls,beforeRetry+1,'partial video processing can retry missing transcription');
+    assert.equal((await db.query<{processing_error:null}>('SELECT processing_error FROM ww_ai_evidence WHERE id=$1',[videoId])).rows[0].processing_error,null);
     delete process.env.OPENAI_API_KEY;
     const sort={id:randomUUID(),workOrderId:'wo-a',gross:3.5,tare:0.5,unit:'kg',measurementConfirmed:false,reason:'too thin',evidenceIds:[id],isTest:true};
     assert.equal((await call('sortout',{...sort,workOrderId:'wo-b'},admin)).status,400);

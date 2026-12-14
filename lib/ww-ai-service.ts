@@ -281,9 +281,9 @@ async function processEvidence(a:Actor,b:Record<string,unknown>) {
   const e=await evidenceRecord(b.id);
   ensure(e.upload_status==='uploaded','not_uploaded','Wait for upload completion / Espera a que termine la carga.',409);
   ensure(e.uploader_id===a.id || MANAGERS.includes(a.role),'processor','Only the uploader or a manager may retry processing / Solo quien cargó la evidencia o gerencia puede reintentar.',403);
-  if(e.processing_status==='complete')return json({id:e.id,analysis:e.analysis,transcript:e.transcript,complete:true});
+  if(e.processing_status==='complete' && !e.processing_error)return json({id:e.id,analysis:e.analysis,transcript:e.transcript,complete:true});
   ensure(aiConfigured(),'ai_not_configured','Transcription is not configured. The original is saved / La transcripción no está configurada. El original está guardado.',503);
-  const claimed=await pool().query("UPDATE ww_ai_evidence SET processing_status='processing',processing_started_at=now(),processing_error=null WHERE id=$1 AND processing_status<>'complete' AND (processing_status<>'processing' OR processing_started_at<now()-interval '2 minutes') RETURNING id",[e.id]);
+  const claimed=await pool().query("UPDATE ww_ai_evidence SET processing_status='processing',processing_started_at=now(),processing_error=null WHERE id=$1 AND (processing_status<>'complete' OR processing_error IS NOT NULL) AND (processing_status<>'processing' OR processing_started_at<now()-interval '2 minutes') RETURNING id",[e.id]);
   ensure(claimed.rows.length,'processing','Processing is already in progress / El procesamiento ya está en curso.',409);
   let job:string | number | undefined;
   try{
