@@ -30,6 +30,7 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
   const db=new PGlite();
   await db.exec('CREATE TABLE "User" (id text PRIMARY KEY,name text,role text,"preferredLang" text,"pinHash" text,active boolean); CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
   await db.exec(await readFile(new URL('../prisma/migrations/20261214000000_work_order_evidence/migration.sql',import.meta.url),'utf8'));
+  await db.exec(await readFile(new URL('../prisma/migrations/20261214010000_ai_processing/migration.sql',import.meta.url),'utf8'));
   const hash=await bcrypt.hash('8765',4);
   await db.query('INSERT INTO "User" VALUES ($1,$2,$3,$4,$5,true),($6,$7,$8,$9,$5,true),($10,$11,$12,$13,null,true)',
     ['admin','Verification Admin','ADMIN','EN',hash,'employee','Verification Employee','EMPLOYEE','ES','nopin','No PIN Profile','ADMIN','EN']);
@@ -37,8 +38,18 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
   const adapter={query,connect:async()=>({query,release(){}})};
   installAiTestPool(adapter as unknown as Pool);
   const sourceCalls:string[]=[];
+  let asrCalls=0,analysisCalls=0,failAnalysis=true;
+  const interpretation={language:'mixed',managementTranslation:'Two hundred bags; about three kilograms sorted out.',summary:'Test observation',employeeReply:'Guardado para revisión.',quantities:[{value:3,unit:'kg',sourceText:'about three kilos',kind:'sorted_weight',approximate:true,requiresConfirmation:true}],sortoutReasons:['too thin'],qualityConcerns:[],positiveFeedback:[],safetyConcern:false};
   const originalFetch=globalThis.fetch;
   globalThis.fetch=async(input,init)=>{
+    if(String(input).startsWith('https://api.openai.com/')){
+      assert.equal(init?.method,'POST');
+      if(String(input).endsWith('audio/transcriptions')){asrCalls++;return Response.json({text:'Terminamos two hundred bags. Separamos about three kilos.'});}
+      analysisCalls++;if(failAnalysis)return Response.json({error:{code:'insufficient_quota'}},{status:429});
+      const payload=JSON.parse(String(init?.body));assert.equal(payload.store,false);
+      assert.match(payload.instructions,/NO inventory-writing/);
+      return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:payload.text?JSON.stringify(interpretation):'Check the existing print queue; no print was submitted.'}]}]});
+    }
     sourceCalls.push(init?.method || 'GET');assert.equal(init?.method,'GET','Ops adapter must never mutate source records');
     const u=new URL(String(input));const table=u.pathname.split('/').at(-1);
     let data:unknown=[];
@@ -92,6 +103,25 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     assert.deepEqual(Buffer.from(await retrieved.arrayBuffer()),bytes.subarray(0,1024));
     assert.equal((await call('media',undefined,'',{id})).status,401);
     assert.equal((await call('media',undefined,admin,{id},{range:'bytes=9999999-'})).status,416);
+    process.env.OPENAI_API_KEY='mock-only';
+    const audioId=randomUUID(),audio=Buffer.from('RIFF0000WAVEtest recording');
+    assert.equal((await call('manifest',{...manifest,id:audioId,mediaType:'audio',mime:'audio/wav',name:'test.wav',bytes:audio.length,sha256:digest(audio)},admin)).status,200);
+    assert.equal((await call('chunk',{id:audioId,seq:0,data:audio.toString('base64')},admin)).status,200);
+    assert.equal((await call('finalize',{id:audioId},admin)).status,200);
+    assert.equal((await call('process',{id:audioId,language:'es'},admin)).status,503);
+    let processed=(await db.query<{transcript:string;processing_status:string}>('SELECT transcript,processing_status FROM ww_ai_evidence WHERE id=$1',[audioId])).rows[0];
+    assert.match(processed.transcript,/Terminamos/,'original transcript survives extraction failure');assert.equal(processed.processing_status,'failed');
+    failAnalysis=false;
+    const interpreted=await (await call('process',{id:audioId,language:'es'},admin)).json();
+    assert.equal(interpreted.inventoryPosted,false);assert.equal(interpreted.analysis.quantities[0].requiresConfirmation,true);
+    assert.equal(asrCalls,1,'retry reuses the saved original-language transcript');
+    const completedCalls=analysisCalls;assert.equal((await call('process',{id:audioId},admin)).status,200);assert.equal(analysisCalls,completedCalls,'completed processing is duplicate-safe');
+    const question={id:randomUUID(),entityType:'work_order',entityId:'wo-a',message:'I need a label',isTest:true};
+    assert.equal((await call('assist',question,admin)).status,200);const questionCalls=analysisCalls;
+    assert.equal((await call('assist',question,admin)).status,200);assert.equal(analysisCalls,questionCalls,'same question retry does not bill twice');
+    assert.equal((await call('assist',{...question,entityId:'wo-b'},admin)).status,409);
+    assert.equal((await (await call('chat',undefined,admin,{entityType:'work_order',entityId:'wo-b'})).json()).messages.length,0);
+    delete process.env.OPENAI_API_KEY;
     const sort={id:randomUUID(),workOrderId:'wo-a',gross:3.5,tare:0.5,unit:'kg',measurementConfirmed:false,reason:'too thin',evidenceIds:[id],isTest:true};
     assert.equal((await call('sortout',{...sort,workOrderId:'wo-b'},admin)).status,400);
     const saved=await (await call('sortout',sort,admin)).json();assert.equal(saved.inventoryPosted,false);assert.equal(saved.measurement.confirmed,false);assert.equal(saved.measurement.net,3);
