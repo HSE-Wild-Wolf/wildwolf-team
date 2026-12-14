@@ -81,6 +81,9 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     assert.equal((await call('context',undefined,admin,{entityId:'not-real'})).status,404);
     const id=randomUUID();const bytes=Buffer.alloc(CHUNK_BYTES+20,17);bytes[0]=255;bytes[1]=216;bytes[2]=255;
     const manifest={id,entityType:'work_order',entityId:'wo-a',mediaType:'photo',mime:'image/jpeg',name:'verification.jpg',bytes:bytes.length,sha256:digest(bytes),note:'',isTest:true};
+    assert.equal((await call('manifest',{...manifest,actorId:'employee'},admin)).status,403,'another person cookie cannot create a queued original');
+    assert.equal((await db.query('SELECT id FROM ww_ai_evidence WHERE id=$1',[id])).rows.length,0);
+    assert.equal((await call('list',undefined,admin,{entityType:'work_order',entityId:'wo-a',actorId:'employee'})).status,403,'stale employee GET is rejected');
     assert.equal((await call('manifest',manifest,employee)).status,403);
     assert.equal((await call('manifest',manifest,admin)).status,200);
     assert.equal((await call('manifest',{...manifest,entityId:'wo-b'},admin)).status,409);
@@ -128,6 +131,12 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     assert.equal((await call('chunk',{id:videoId,seq:0,data:video.toString('base64')},admin)).status,200);
     assert.equal((await call('finalize',{id:videoId},admin)).status,200);
     assert.equal((await call('frame',{id:videoId,seq:0,data:frameBytes.toString('base64')},admin)).status,200);
+    await db.query("UPDATE ww_ai_evidence SET processing_status='processing' WHERE id=$1",[videoId]);
+    assert.equal((await call('frame',{id:videoId,seq:1,data:frameBytes.toString('base64')},admin)).status,409,'new frame cannot race an in-flight review');
+    assert.equal((await call('frame',{id:videoId,seq:0,data:frameBytes.toString('base64')},admin)).status,200,'identical frame retry remains safe while processing');
+    await db.query("UPDATE ww_ai_evidence SET processing_status='complete' WHERE id=$1",[videoId]);
+    assert.equal((await call('frame',{id:videoId,seq:1,data:frameBytes.toString('base64')},admin)).status,200);
+    assert.equal((await db.query<{processing_status:string}>('SELECT processing_status FROM ww_ai_evidence WHERE id=$1',[videoId])).rows[0].processing_status,'pending','later frame requires another review');
     failAsr=true;assert.equal((await call('process',{id:videoId},admin)).status,200);
     const warned=(await db.query<{processing_error:string}>('SELECT processing_error FROM ww_ai_evidence WHERE id=$1',[videoId])).rows[0];assert.match(warned.processing_error,/Audio transcription unavailable/);
     failAsr=false;const beforeRetry=asrCalls;assert.equal((await call('process',{id:videoId},admin)).status,200);assert.equal(asrCalls,beforeRetry+1,'partial video processing can retry missing transcription');

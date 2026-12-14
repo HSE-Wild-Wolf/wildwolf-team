@@ -249,8 +249,10 @@ async function frame(a:Actor,b:Record<string,unknown>) {
   ensure(bytes.length<=460800 && validMedia('photo','image/jpeg',bytes),'frame_type','Unsupported video frame');
   await transaction(async c=>{
     await c.query('SELECT pg_advisory_xact_lock(20261214)');
+    const locked=await c.query('SELECT processing_status FROM ww_ai_evidence WHERE id=$1 FOR UPDATE',[e.id]);
     const prior=await c.query('SELECT sha256 FROM ww_ai_frames WHERE evidence_id=$1 AND seq=$2',[e.id,seq]);
     if(prior.rows.length){ensure(prior.rows[0].sha256===hash,'conflict','Frame retry contains different bytes',409);return;}
+    ensure(locked.rows[0].processing_status!=='processing','processing','Review is in progress. Retry the additional image / La revisión está en curso. Reintenta la imagen adicional.',409);
     const usage=await c.query('SELECT (SELECT coalesce(sum(byte_length),0) FROM ww_ai_evidence)+(SELECT coalesce(sum(octet_length(data)),0) FROM ww_ai_frames) AS bytes');
     ensure(Number(usage.rows[0].bytes)+bytes.length<=Number(process.env.WW_AI_STORAGE_BUDGET_BYTES || 262144000),'storage_budget','Video is retained. Additional analysis storage is full / El video se conserva. No hay espacio para análisis adicional.',507);
     await c.query('INSERT INTO ww_ai_frames(evidence_id,seq,data,sha256) VALUES($1,$2,$3,$4)',[e.id,seq,bytes,hash]);
@@ -295,7 +297,7 @@ async function processEvidence(a:Actor,b:Record<string,unknown>) {
     let original=e.transcript || e.note || '', warning:string|null=null;
     if(['audio','video'].includes(e.media_type) && !e.transcript){
       try{
-        const name=e.mime_type.includes('mp4')?'recording.mp4':e.mime_type.includes('quicktime')?'recording.mp4':e.mime_type.includes('wav')?'recording.wav':e.mime_type.includes('mpeg')?'recording.mp3':e.mime_type.includes('ogg')?'recording.ogg':'recording.webm';
+        const name=/mp4|m4a|quicktime/.test(e.mime_type)?'recording.mp4':e.mime_type.includes('wav')?'recording.wav':e.mime_type.includes('mpeg')?'recording.mp3':e.mime_type.includes('ogg')?'recording.ogg':'recording.webm';
         original=await transcribe(await originalBytes(e.id),e.mime_type,name,deadline);
         await pool().query('UPDATE ww_ai_evidence SET transcript=$2 WHERE id=$1 AND transcript IS NULL',[e.id,original]);
       }catch(err){if(e.media_type!=='video' || !images.length)throw err;warning='Audio transcription unavailable; selected video frames analyzed / Audio no transcrito; se analizaron imágenes seleccionadas del video.';}
@@ -363,6 +365,8 @@ export async function handleAi(req:Request) {
       return await report({id:'ww-ai-report-service',name:'Wild Wolf AI report service',role:'MANAGER',preferredLang:'EN'},url);
     }
     const a=await actor(req);
+    const expectedActor=url.searchParams.get('actorId');
+    ensure(!expectedActor || expectedActor===a.id,'actor_changed','The employee changed. Sign in again / Cambió la persona. Inicia sesión otra vez.',403);
     if(op==='session' && req.method==='GET')return json({user:safeActor(a),aiConfigured:aiConfigured(),inventoryWrites:false});
     if(op==='logout' && req.method==='POST') {
       const token=(req.headers.get('cookie') || '').match(/ww_ai_session=([a-f0-9]+)/)?.[1];
@@ -378,6 +382,7 @@ export async function handleAi(req:Request) {
     if(op==='chat' && req.method==='GET')return await chatHistory(a,url);
     if(req.method==='POST') {
       const b=await input(req);
+      ensure(b.actorId===undefined || b.actorId===a.id,'actor_changed','The employee changed. Sign in again / Cambió la persona. Inicia sesión otra vez.',403);
       if(op==='manifest')return await manifest(a,b);
       if(op==='chunk')return await chunk(a,b);
       if(op==='finalize')return await finalize(a,b);
