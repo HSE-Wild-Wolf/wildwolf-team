@@ -31,6 +31,7 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
   await db.exec('CREATE TABLE "User" (id text PRIMARY KEY,name text,role text,"preferredLang" text,"pinHash" text,active boolean); CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
   await db.exec(await readFile(new URL('../prisma/migrations/20261214000000_work_order_evidence/migration.sql',import.meta.url),'utf8'));
   await db.exec(await readFile(new URL('../prisma/migrations/20261214010000_ai_processing/migration.sql',import.meta.url),'utf8'));
+  await db.exec(await readFile(new URL('../prisma/migrations/20261214021000_sortout_context/migration.sql',import.meta.url),'utf8'));
   await db.query('INSERT INTO "User" VALUES ($1,$2,$3,$4,null,false)',['ww-ai-report-service','Report service','MANAGER','EN']);
   const hash=await bcrypt.hash('8765',4);
   await db.query('INSERT INTO "User" VALUES ($1,$2,$3,$4,$5,true),($6,$7,$8,$9,$5,true),($10,$11,$12,$13,null,true)',
@@ -136,6 +137,10 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     assert.equal((await call('report',undefined,'',{}, {'x-ww-ai-report':'test-report-secret'})).status,200);
     assert.equal((await call('session',undefined,'',{}, {'x-ww-ai-report':'test-report-secret'})).status,401,'report secret grants no employee or media access');
     assert.deepEqual(report.evidence,[]);assert.deepEqual(report.sortouts,[]);assert.equal(report.supplierSortoutRates,null);
+    assert.equal((await call('ledger',undefined,employee)).status,403);
+    assert.equal((await (await call('ledger',undefined,admin)).json()).sortouts.length,0,'management search excludes test records');
+    assert.equal((await call('sortout',{id:randomUUID(),workOrderId:'wo-b',gross:4,tare:1,unit:'kg',measurementConfirmed:true,supplier:'Barkhan',reason:'too thin',isTest:false},admin)).status,200);
+    for(const q of ['Barkhan','WW-B','12-BULLY-8OZ','too thin','3.000000'])assert.equal((await (await call('ledger',undefined,admin,{q})).json()).sortouts.length,1,'ledger searches '+q);
     await assert.rejects(db.query("INSERT INTO ww_ai_sortouts(id,work_order_id,actor_id,gross,tare,net,unit,measurement_confirmed) VALUES($1,'wo-a','admin',3,null,null,'kg',true)",[randomUUID()]));
     await assert.rejects(db.query("INSERT INTO ww_ai_sortouts(id,work_order_id,actor_id,gross,tare,net,unit) VALUES($1,'wo-a','admin',3,1,3,'kg')",[randomUUID()]));
     for(let i=0;i<5;i++)assert.equal((await call('login',{name:'Verification Employee',pin:'0000'})).status,401);

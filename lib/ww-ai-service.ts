@@ -186,7 +186,7 @@ async function media(req:Request,url:URL,a:Actor) {
 }
 async function sortout(a:Actor,b:Record<string,unknown>) {
   ensure(uuid(b.id),'id','Invalid sort-out ID');
-  const wo=text(b.workOrderId,100); await workOrder(wo);
+  const wo=text(b.workOrderId,100), context=await workOrder(wo);
   const m=sortoutMeasurement(b.gross,b.tare,b.unit,b.measurementConfirmed);
   const reason=text(b.reason ?? '',1000), note=text(b.note ?? ''), supplier=text(b.supplier ?? '',200), lot=text(b.supplierLot ?? '',200), location=text(b.location ?? '',200);
   const ids=b.evidenceIds || []; ensure(Array.isArray(ids) && ids.length<=50 && ids.every(uuid),'evidence','Invalid evidence links');
@@ -195,7 +195,7 @@ async function sortout(a:Actor,b:Record<string,unknown>) {
   await transaction(async c=>{
     if(ids.length){const linked=await c.query("SELECT count(*)::int n FROM ww_ai_evidence WHERE id=ANY($1::uuid[]) AND entity_type='work_order' AND entity_id=$2 AND upload_status='uploaded' AND is_test=$3",[ids,wo,test]);ensure(linked.rows[0].n===new Set(ids).size,'evidence_context','Evidence must belong to this work order / La evidencia debe pertenecer a esta orden.');}
     const r=await c.query('INSERT INTO ww_ai_sortouts(id,work_order_id,actor_id,supplier,supplier_lot,reason,location,gross,tare,net,unit,measurement_confirmed,disposition,evidence_ids,note,is_test) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT(id) DO NOTHING RETURNING id',values);
-    if(r.rowCount){await audit(c,a,'sortout_recorded',String(b.id),{workOrder:wo,measurementConfirmed:m.confirmed,inventoryPosted:false});if(!test)await c.query("INSERT INTO ww_ai_outcomes(work_order_id,outcome,actor_id) VALUES($1,'recorded',$2) ON CONFLICT(work_order_id) DO UPDATE SET outcome='recorded',actor_id=$2,updated_at=now()",[wo,a.id]);}
+    if(r.rowCount){await c.query('UPDATE ww_ai_sortouts SET context_snapshot=$2 WHERE id=$1',[b.id,JSON.stringify(context)]);await audit(c,a,'sortout_recorded',String(b.id),{workOrder:wo,measurementConfirmed:m.confirmed,inventoryPosted:false});if(!test)await c.query("INSERT INTO ww_ai_outcomes(work_order_id,outcome,actor_id) VALUES($1,'recorded',$2) ON CONFLICT(work_order_id) DO UPDATE SET outcome='recorded',actor_id=$2,updated_at=now()",[wo,a.id]);}
     else {const e=(await c.query('SELECT * FROM ww_ai_sortouts WHERE id=$1',[b.id])).rows[0];ensure(e.actor_id===a.id && e.work_order_id===wo && e.reason===reason && e.note===note && e.supplier===supplier && e.supplier_lot===lot && e.location===location && e.is_test===test && e.unit===m.unit && e.measurement_confirmed===m.confirmed && JSON.stringify(e.evidence_ids)===JSON.stringify(ids) && (e.gross===null?m.gross===null:Number(e.gross)===m.gross) && (e.tare===null?m.tare===null:Number(e.tare)===m.tare) && (e.net===null?m.net===null:Number(e.net)===m.net),'conflict','A different record already uses this ID / Este ID ya pertenece a otro registro.',409);}
   });
   return json({id:b.id,measurement:m,disposition:disposition(reason+' '+note),inventoryPosted:false});
@@ -227,6 +227,18 @@ async function report(a:Actor,url:URL) {
     inventoryPosted:false,emailDelivery:'managed_by_scheduled_gmail_delivery'};
   await pool().query('INSERT INTO ww_ai_reports(report_date,report,generated_by) VALUES($1,$2,$3) ON CONFLICT(report_date) DO UPDATE SET report=$2,generated_by=$3,generated_at=now()',[day,JSON.stringify(body),a.id]);
   return json(body);
+}
+async function sortoutLedger(a:Actor,url:URL) {
+  ensure(MANAGERS.includes(a.role),'manager','Manager access required / Se requiere acceso de gerencia.',403);
+  const today=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+  const from=url.searchParams.get('from') || new Date(Date.parse(today+'T12:00:00Z')-30*86400000).toISOString().slice(0,10),to=url.searchParams.get('to') || today;
+  easternDay(from);easternDay(to);ensure(from<=to,'date_range','Choose an ordered date range / Elige un intervalo de fechas válido.');
+  const query=text(url.searchParams.get('q') || '',200).trim(),term=query?'%'+query+'%':'';
+  const rows=await pool().query(`SELECT s.*,u.name AS actor FROM ww_ai_sortouts s JOIN "User" u ON u.id=s.actor_id
+    WHERE NOT s.is_test AND (s.created_at AT TIME ZONE 'America/New_York')::date BETWEEN $1::date AND $2::date
+    AND ($3='' OR concat_ws(' ',s.work_order_id,s.context_snapshot->>'workOrderId',s.context_snapshot->>'sku',s.context_snapshot->>'product',s.supplier,s.supplier_lot,s.reason,s.location,s.disposition,s.net::text,s.unit,s.note) ILIKE $3)
+    ORDER BY s.created_at DESC LIMIT 201`,[from,to,term]);
+  return json({from,to,query,sortouts:rows.rows.slice(0,200),truncated:rows.rows.length>200,inventoryPosted:false});
 }
 async function frame(a:Actor,b:Record<string,unknown>) {
   const e=await evidenceRecord(b.id);
@@ -362,6 +374,7 @@ export async function handleAi(req:Request) {
     if(op==='list' && req.method==='GET')return await list(url,a);
     if(op==='media' && (req.method==='GET'||req.method==='HEAD'))return await media(req,url,a);
     if(op==='report' && req.method==='GET')return await report(a,url);
+    if(op==='ledger' && req.method==='GET')return await sortoutLedger(a,url);
     if(op==='chat' && req.method==='GET')return await chatHistory(a,url);
     if(req.method==='POST') {
       const b=await input(req);
