@@ -172,6 +172,14 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     assert.equal(counts.records[0].countId,countId+':1');assert.equal(counts.records[0].quantity,120);assert.equal(counts.records[0].status,'PENDING');assert.equal(counts.records[0].observedUtc,observedUtc);
     assert.equal((await call('inventory-counts',undefined,'',{}, {'x-ww-ai-report':'wrong'})).status,403);
     assert.equal((await call('inventory-counts',undefined,'',{}, {'x-ww-ai-report':'test-report-secret'})).status,200);
+    assert.equal((await call('inventory-count-redeem')).status,401);
+    assert.equal((await call('inventory-count-ticket',{id},employee)).status,409);
+    const ticketResponse=await call('inventory-count-ticket',{id:countId},employee);
+    assert.equal(ticketResponse.status,200);const ticket=(await ticketResponse.json()).ticket;
+    const redeemed=await (await call('inventory-count-redeem',undefined,'',{}, {authorization:'Bearer '+ticket})).json();
+    assert.equal(redeemed.inventoryPosted,false);assert.equal(redeemed.records.length,1);assert.equal(redeemed.records[0].countId,countId+':1');
+    assert.equal((await call('inventory-count-redeem',undefined,'',{}, {authorization:'Bearer '+ticket.replace(/.$/,(x:string)=>x==='A'?'B':'A')})).status,403);
+
 
     assert.equal((await call('ledger',undefined,employee)).status,403);
     assert.equal((await (await call('ledger',undefined,admin)).json()).sortouts.length,0,'management search excludes test records');

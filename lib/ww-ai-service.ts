@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, timingSafeEqual, createHmac } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 import bcrypt from 'bcryptjs';
 import { ApiError, ensure, text, uuid, digest, MAX_BYTES, CHUNK_BYTES, validMedia, sortoutMeasurement, disposition, byteRange, easternDay } from './ww-ai-rules';
@@ -362,6 +362,39 @@ async function assist(a:Actor,b:Record<string,unknown>) {
     });return json({reply:result.reply,inventoryPosted:false});
   }catch(err){await pool().query("UPDATE ww_ai_chat_requests SET state='failed',updated_at=now() WHERE id=$1",[b.id]);if(job)await pool().query("UPDATE ww_ai_model_usage SET status='failed',completed_at=now() WHERE id=$1",[job]);throw err;}
 }
+function countRows(e:Record<string,any>){
+  const candidates=Array.isArray(e.analysis?.inventoryCounts)?e.analysis.inventoryCounts:[];
+  return candidates.flatMap((entry:unknown,index:number)=>{
+    const parsed=countCandidate.safeParse(entry);if(!parsed.success)return [];
+    const c=parsed.data, observed=e.context_snapshot?.observedAt || null;
+    return [{countId:e.id+':'+(index+1),sessionId:e.entity_id,observedUtc:observed,kind:c.kind,sourceId:c.sourceId,product:c.spokenProduct,unit:c.unit,quantity:c.quantity,scope:c.scope,location:c.location,evidenceId:e.id,evidenceUrl:'https://wildwolf-ops.vercel.app/?aiInventory='+encodeURIComponent(e.entity_id.slice(16))+'&aiEvidence='+encodeURIComponent(e.id),sourceText:c.sourceText,submittedBy:e.uploader,status:observed?proposedStatus(c):'NEEDS_REVIEW',notes:c.notes,confidence:c.confidence,capturedAtUtc:new Date(e.created_at).toISOString()}];
+  });
+}
+function countTicketSignature(body:string){
+  const key=process.env.SESSION_SECRET;
+  ensure(key && key.length>=16,'ticket_unavailable','Count review transfer is not configured; original remains saved.',503);
+  return createHmac('sha256',key).update('ww-count-review-v1:'+body).digest('base64url');
+}
+async function issueCountTicket(a:Actor,b:Record<string,unknown>){
+  const e=await evidenceRecord(b.id);
+  ensure(isInventorySession(e.entity_type,e.entity_id) && !e.is_test && e.upload_status==='uploaded' && e.processing_status==='complete','count_not_ready','Count interpretation is not ready.',409);
+  ensure(e.uploader_id===a.id||MANAGERS.includes(a.role),'count_denied','Only the recorder or a manager may transfer these proposals.',403);
+  const body=Buffer.from(JSON.stringify({scope:'count-review-only',evidenceId:e.id,actorId:a.id,exp:Date.now()+10*60*1000})).toString('base64url');
+  return json({ticket:body+'.'+countTicketSignature(body),expiresInSeconds:600,inventoryPosted:false});
+}
+async function redeemCountTicket(req:Request){
+  const token=(req.headers.get('authorization')||'').match(/^Bearer ([A-Za-z0-9_-]{1,2500}\.[A-Za-z0-9_-]{43})$/)?.[1]||'';
+  ensure(token,'ticket_denied','Count transfer authorization required.',401);
+  const [body,sig]=token.split('.');
+  ensure(sameSecret(sig,countTicketSignature(body)),'ticket_denied','Invalid count transfer authorization.',403);
+  let p;try{p=JSON.parse(Buffer.from(body,'base64url').toString('utf8'));}catch{throw new ApiError(403,'ticket_denied','Invalid count transfer authorization.');}
+  ensure(p?.scope==='count-review-only' && uuid(p.evidenceId) && typeof p.actorId==='string' && Number.isFinite(p.exp) && p.exp>Date.now() && p.exp<=Date.now()+10*60*1000,'ticket_denied','Expired or invalid transfer authorization.',403);
+  const active=await pool().query('SELECT id,role FROM "User" WHERE id=$1 AND active AND "pinHash" IS NOT NULL',[p.actorId]);
+  ensure(active.rows.length===1,'ticket_denied','Account is no longer active.',403);
+  const e=await evidenceRecord(p.evidenceId);
+  ensure(isInventorySession(e.entity_type,e.entity_id) && !e.is_test && e.upload_status==='uploaded' && e.processing_status==='complete' && (e.uploader_id===p.actorId||MANAGERS.includes(active.rows[0].role)),'ticket_denied','Evidence is not authorized for transfer.',403);
+  return json({records:countRows(e),inventoryPosted:false});
+}
 async function exportInventoryCounts(a:Actor,url:URL){
   ensure(MANAGERS.includes(a.role),'manager','Manager access required / Se requiere acceso de gerencia.',403);
   const since=url.searchParams.get('since')||new Date(Date.now()-30*86400000).toISOString();
@@ -382,8 +415,9 @@ export async function handleAi(req:Request) {
   try {
     checkOrigin(req);
     const url=new URL(req.url), op=url.searchParams.get('op') || 'session';
-    if(op==='health' && req.method==='GET')return json({release:'ww-ai-voice-2-inventory',inventoryCountCapture:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
+    if(op==='health' && req.method==='GET')return json({release:'ww-ai-voice-3-inventory',inventoryCountCapture:true,countReviewTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
     if(op==='login' && req.method==='POST')return await login(req,await input(req));
+    if(op==='inventory-count-redeem' && req.method==='GET')return await redeemCountTicket(req);
     if((op==='report'||op==='inventory-counts') && req.method==='GET' && req.headers.has('x-ww-ai-report')){
       ensure(sameSecret(req.headers.get('x-ww-ai-report') || '',process.env.WW_AI_REPORT_SECRET || ''),'report_denied','Report access denied',403);
       const service={id:'ww-ai-report-service',name:'Wild Wolf AI report service',role:'MANAGER',preferredLang:'EN'};
@@ -409,6 +443,7 @@ export async function handleAi(req:Request) {
     if(req.method==='POST') {
       const b=await input(req);
       ensure(b.actorId===undefined || b.actorId===a.id,'actor_changed','The employee changed. Sign in again / Cambió la persona. Inicia sesión otra vez.',403);
+      if(op==='inventory-count-ticket')return await issueCountTicket(a,b);
       if(op==='manifest')return await manifest(a,b);
       if(op==='chunk')return await chunk(a,b);
       if(op==='finalize')return await finalize(a,b);
