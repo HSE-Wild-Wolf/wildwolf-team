@@ -31,6 +31,7 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
   await db.exec('CREATE TABLE "User" (id text PRIMARY KEY,name text,role text,"preferredLang" text,"pinHash" text,active boolean); CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
   await db.exec(await readFile(new URL('../prisma/migrations/20261214000000_work_order_evidence/migration.sql',import.meta.url),'utf8'));
   await db.exec(await readFile(new URL('../prisma/migrations/20261214010000_ai_processing/migration.sql',import.meta.url),'utf8'));
+  await db.query('INSERT INTO "User" VALUES ($1,$2,$3,$4,null,false)',['ww-ai-report-service','Report service','MANAGER','EN']);
   const hash=await bcrypt.hash('8765',4);
   await db.query('INSERT INTO "User" VALUES ($1,$2,$3,$4,$5,true),($6,$7,$8,$9,$5,true),($10,$11,$12,$13,null,true)',
     ['admin','Verification Admin','ADMIN','EN',hash,'employee','Verification Employee','EMPLOYEE','ES','nopin','No PIN Profile','ADMIN','EN']);
@@ -130,6 +131,10 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     const safety=await (await call('sortout',{...sort,id:randomUUID(),reason:'moho',measurementConfirmed:true},admin)).json();assert.equal(safety.disposition,'safety_hold');
     assert.equal((await db.query<{n:number}>('SELECT count(*)::int n FROM ww_ai_outcomes')).rows[0].n,0,'test records never change real work-order reconciliation');
     const report=await (await call('report',undefined,admin,{date:new Date().toISOString().slice(0,10)})).json();
+    process.env.WW_AI_REPORT_SECRET='test-report-secret';
+    assert.equal((await call('report',undefined,'',{}, {'x-ww-ai-report':'wrong'})).status,403);
+    assert.equal((await call('report',undefined,'',{}, {'x-ww-ai-report':'test-report-secret'})).status,200);
+    assert.equal((await call('session',undefined,'',{}, {'x-ww-ai-report':'test-report-secret'})).status,401,'report secret grants no employee or media access');
     assert.deepEqual(report.evidence,[]);assert.deepEqual(report.sortouts,[]);assert.equal(report.supplierSortoutRates,null);
     await assert.rejects(db.query("INSERT INTO ww_ai_sortouts(id,work_order_id,actor_id,gross,tare,net,unit,measurement_confirmed) VALUES($1,'wo-a','admin',3,null,null,'kg',true)",[randomUUID()]));
     await assert.rejects(db.query("INSERT INTO ww_ai_sortouts(id,work_order_id,actor_id,gross,tare,net,unit) VALUES($1,'wo-a','admin',3,1,3,'kg')",[randomUUID()]));

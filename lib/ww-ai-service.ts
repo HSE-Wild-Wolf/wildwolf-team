@@ -107,7 +107,7 @@ async function manifest(a:Actor,b:Record<string,unknown>) {
     await c.query('SELECT pg_advisory_xact_lock(20261214)');
     const existing=await c.query('SELECT id FROM ww_ai_evidence WHERE id=$1',[b.id]);
     if(!existing.rows.length){
-      const usage=await c.query('SELECT coalesce(sum(byte_length),0)::text as bytes FROM ww_ai_evidence');
+      const usage=await c.query('SELECT ((SELECT coalesce(sum(byte_length),0) FROM ww_ai_evidence)+(SELECT coalesce(sum(octet_length(data)),0) FROM ww_ai_frames))::text AS bytes');
       const budget=Number(process.env.WW_AI_STORAGE_BUDGET_BYTES || 262144000);
       ensure(Number.isFinite(budget) && Number(usage.rows[0].bytes)+length<=budget,'storage_budget','Evidence storage budget reached. Keep the original on this phone and ask a manager / Se alcanzó el límite de evidencia. Conserva el original en este teléfono y avisa a gerencia.',507);
     }
@@ -215,14 +215,16 @@ async function report(a:Actor,url:URL) {
   ensure(MANAGERS.includes(a.role),'manager','Manager access required / Se requiere acceso de gerencia.',403);
   const day=url.searchParams.get('date') || new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
   ensure(/^\d{4}-\d{2}-\d{2}$/.test(day) && !Number.isNaN(Date.parse(day)),'date','Invalid date');
-  const result=await pool().query("SELECT e.id,e.entity_id,e.media_type,e.note,e.transcript,e.management_translation,e.summary,e.analysis,e.context_snapshot,e.processing_status,e.created_at,u.name as uploader FROM ww_ai_evidence e JOIN \"User\" u ON u.id=e.uploader_id WHERE (e.created_at AT TIME ZONE 'America/New_York')::date=$1 AND NOT e.is_test AND e.upload_status='uploaded' ORDER BY e.created_at",[day]);
+  const result=await pool().query("SELECT e.id,e.entity_type,e.entity_id,e.media_type,e.note,e.transcript,e.management_translation,e.summary,e.analysis,e.context_snapshot,e.processing_status,e.created_at,u.name as uploader FROM ww_ai_evidence e JOIN \"User\" u ON u.id=e.uploader_id WHERE (e.created_at AT TIME ZONE 'America/New_York')::date=$1 AND NOT e.is_test AND e.upload_status='uploaded' ORDER BY e.created_at",[day]);
   const so=await pool().query("SELECT s.*,u.name as actor FROM ww_ai_sortouts s JOIN \"User\" u ON u.id=s.actor_id WHERE (s.created_at AT TIME ZONE 'America/New_York')::date=$1 AND NOT s.is_test ORDER BY created_at",[day]);
   const window=easternDay(day);
   const ledger=await opsRead('production_ledger','select=*&created_at=gte.'+window.start+'&created_at=lt.'+window.end+'&order=created_at.asc&limit=1000');
+  const ids=[...new Set([...ledger.map((r:{work_order_id?:string})=>r.work_order_id),...result.rows.filter(r=>r.entity_type==='work_order').map(r=>r.entity_id),...so.rows.map(r=>r.work_order_id)].filter(Boolean))].slice(0,100);
+  const workOrders=await Promise.all(ids.map(id=>workOrder(String(id))));
   const body={date:day,timeZone:'America/New_York',generatedAt:new Date().toISOString(),evidence:result.rows,sortouts:so.rows,
-    productionLedger:ledger,sourceCoverage:{productionLedger:ledger.length<1000?'bounded_day':'truncated_at_1000',evidence:'complete_for_day'},
+    productionLedger:ledger,workOrders,sourceCoverage:{productionLedger:ledger.length<1000?'bounded_day':'truncated_at_1000',evidence:'complete_for_day',workOrderDetails:'first_100_referenced'},
     supplierSortoutRates:null,rateNote:'Measured processed weight is not recorded. No sort-out percentage can be calculated.',
-    inventoryPosted:false,emailDelivery:'not_configured'};
+    inventoryPosted:false,emailDelivery:'managed_by_scheduled_gmail_delivery'};
   await pool().query('INSERT INTO ww_ai_reports(report_date,report,generated_by) VALUES($1,$2,$3) ON CONFLICT(report_date) DO UPDATE SET report=$2,generated_by=$3,generated_at=now()',[day,JSON.stringify(body),a.id]);
   return json(body);
 }
@@ -344,6 +346,10 @@ export async function handleAi(req:Request) {
     const url=new URL(req.url), op=url.searchParams.get('op') || 'session';
     if(op==='health' && req.method==='GET')return json({release:'ww-ai-voice-1',ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
     if(op==='login' && req.method==='POST')return await login(req,await input(req));
+    if(op==='report' && req.method==='GET' && req.headers.has('x-ww-ai-report')){
+      ensure(sameSecret(req.headers.get('x-ww-ai-report') || '',process.env.WW_AI_REPORT_SECRET || ''),'report_denied','Report access denied',403);
+      return await report({id:'ww-ai-report-service',name:'Wild Wolf AI report service',role:'MANAGER',preferredLang:'EN'},url);
+    }
     const a=await actor(req);
     if(op==='session' && req.method==='GET')return json({user:safeActor(a),aiConfigured:aiConfigured(),inventoryWrites:false});
     if(op==='logout' && req.method==='POST') {

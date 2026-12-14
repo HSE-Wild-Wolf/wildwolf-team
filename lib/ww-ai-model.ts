@@ -24,7 +24,7 @@ async function request(path:string,body:unknown,deadline:number,multipart=false)
   try{r=await fetch('https://api.openai.com/v1/'+path,{method:'POST',headers,body:multipart?body as FormData:JSON.stringify(body),signal:AbortSignal.timeout(Math.min(35000,remaining))});}
   catch{throw new ApiError(503,'ai_timeout','Processing was interrupted. Your original is saved; retry / Se interrumpió el procesamiento. Tu original está guardado; reintenta.');}
   if(!r.ok){
-    let quota=false;try{const e=await r.json();quota=e.error?.code==='insufficient_quota';}catch{}
+    let quota=false;try{const e=await r.json();quota=['insufficient_quota','credit_balance_exhausted'].includes(e.error?.code);}catch{}
     throw new ApiError(503,quota?'ai_quota':'ai_unavailable','AI processing is temporarily unavailable. Your original is saved; retry or ask a manager / El procesamiento de IA no está disponible. Tu original está guardado; reintenta o avisa a gerencia.');
   }
   return r.json();
