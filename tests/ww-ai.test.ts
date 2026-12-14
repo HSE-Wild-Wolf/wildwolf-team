@@ -49,8 +49,8 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
       if(String(input).endsWith('audio/transcriptions')){asrCalls++;return failAsr?Response.json({error:{code:'credit_balance_exhausted'}},{status:429}):Response.json({text:'Terminamos two hundred bags. Separamos about three kilos.'});}
       analysisCalls++;if(failAnalysis)return Response.json({error:{code:'insufficient_quota'}},{status:429});
       const payload=JSON.parse(String(init?.body));assert.equal(payload.store,false);
-      assert.match(payload.instructions,/NO inventory-writing/);
-      return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:payload.text?JSON.stringify(interpretation):'Check the existing print queue; no print was submitted.'}]}]});
+      if(payload.text?.format?.name!=='wild_wolf_management_english')assert.match(payload.instructions,/NO inventory-writing/);
+      return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:payload.text?.format?.name==='wild_wolf_management_english'?JSON.stringify({managementTranslation:'We finished two hundred bags. We sorted out about three kilograms.',summary:'Test observation in English.'}):payload.text?JSON.stringify(interpretation):'Check the existing print queue; no print was submitted.'}]}]});
     }
     sourceCalls.push(init?.method || 'GET');assert.equal(init?.method,'GET','Ops adapter must never mutate source records');
     const u=new URL(String(input));const table=u.pathname.split('/').at(-1);
