@@ -157,6 +157,22 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     assert.equal((await call('report',undefined,'',{}, {'x-ww-ai-report':'test-report-secret'})).status,200);
     assert.equal((await call('session',undefined,'',{}, {'x-ww-ai-report':'test-report-secret'})).status,401,'report secret grants no employee or media access');
     assert.deepEqual(report.evidence,[]);assert.deepEqual(report.sortouts,[]);assert.equal(report.supplierSortoutRates,null);
+    const countSession='inventory-count:'+randomUUID(),countId=randomUUID();
+    const observedUtc=new Date().toISOString(), spoken='Total 120 bags of 12 inch bully sticks 8 oz.';
+    const countRow={kind:'FG',sourceId:'12-BULLY-8OZ',spokenProduct:'12 inch bully sticks 8 oz',quantity:120,unit:'bags',scope:'FULL',location:'',sourceText:spoken,confidence:'ESTIMATE',notes:''};
+    const countContext=await (await call('context',undefined,employee,{entityType:'general',entityId:countSession})).json();
+    assert.equal(countContext.context.inventoryCount,true);
+    assert.equal((await call('context',undefined,employee,{entityType:'general',entityId:'inventory-count:invalid'})).status,400);
+    assert.equal((await call('manifest',{id:countId,entityType:'general',entityId:countSession,mediaType:'note',mime:'text/plain',name:'walkthrough',bytes:0,sha256:digest(''),note:spoken,isTest:false,createdAt:observedUtc},employee)).status,200);
+    assert.equal((await (await call('list',undefined,admin,{entityType:'general',entityId:countSession})).json()).evidence.length,1);
+    assert.equal((await call('inventory-counts',undefined,employee)).status,403);
+    await db.query("UPDATE ww_ai_evidence SET processing_status='complete',analysis=$2 WHERE id=$1",[countId,JSON.stringify({inventoryCounts:[countRow]})]);
+    const counts=await (await call('inventory-counts',undefined,admin)).json();
+    assert.equal(counts.inventoryPosted,false);assert.equal(counts.records.length,1);
+    assert.equal(counts.records[0].countId,countId+':1');assert.equal(counts.records[0].quantity,120);assert.equal(counts.records[0].status,'PENDING');assert.equal(counts.records[0].observedUtc,observedUtc);
+    assert.equal((await call('inventory-counts',undefined,'',{}, {'x-ww-ai-report':'wrong'})).status,403);
+    assert.equal((await call('inventory-counts',undefined,'',{}, {'x-ww-ai-report':'test-report-secret'})).status,200);
+
     assert.equal((await call('ledger',undefined,employee)).status,403);
     assert.equal((await (await call('ledger',undefined,admin)).json()).sortouts.length,0,'management search excludes test records');
     assert.equal((await call('sortout',{id:randomUUID(),workOrderId:'wo-b',gross:4,tare:1,unit:'kg',measurementConfirmed:true,supplier:'Barkhan',reason:'too thin',isTest:false},admin)).status,200);

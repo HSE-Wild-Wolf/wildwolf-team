@@ -4,6 +4,7 @@ import bcrypt from 'bcryptjs';
 import { ApiError, ensure, text, uuid, digest, MAX_BYTES, CHUNK_BYTES, validMedia, sortoutMeasurement, disposition, byteRange, easternDay } from './ww-ai-rules';
 import { workOrder, opsRead } from './ww-ai-source';
 import { aiConfigured, analyzeEvidence, transcribe, assistEmployee } from './ww-ai-model';
+import { isInventorySession, countCandidate, proposedStatus, observedTime } from './ww-ai-counts';
 
 const globalPool = globalThis as unknown as { wwAiPool?: Pool };
 export function installAiTestPool(value:Pool) {
@@ -82,6 +83,7 @@ async function entity(type:unknown,id:unknown) {
   ensure(type==='work_order' || type==='general','entity','Invalid context / Contexto no válido.');
   const value=text(id,100);
   if(type==='work_order')return workOrder(value);
+  if(isInventorySession(type,value))return {id:value,product:'Inventory walkthrough',inventoryCount:true,retrievedAt:new Date().toISOString()};
   ensure(value==='warehouse','entity','Invalid general context / Contexto general no válido.');
   return {id:'warehouse',product:'General warehouse observation',retrievedAt:new Date().toISOString()};
 }
@@ -100,7 +102,8 @@ async function manifest(a:Actor,b:Record<string,unknown>) {
   if(media!=='note')ensure(/^(image\/(jpeg|png|webp|heic|heif)|(audio|video)\/(webm|ogg|mp4|mpeg|wav|x-wav|x-m4a|quicktime))$/.test(mime),'mime','Unsupported file type / Tipo de archivo no compatible.');
   const note=text(b.note ?? ''), name=text(b.name ?? 'recording',200);
   ensure(media!=='note' || note.trim(),'empty','Write a note / Escribe una nota.');
-  const ctx=await entity(b.entityType,b.entityId);
+  const baseContext=await entity(b.entityType,b.entityId);
+  const ctx=isInventorySession(b.entityType,b.entityId)?{...baseContext,observedAt:observedTime(b.createdAt)}:baseContext;
   const test=b.isTest===true || a.id.startsWith('ww-ai-verification-');
   ensure(!test || MANAGERS.includes(a.role),'test_permission','Only managers can mark test evidence / Solo gerencia puede marcar evidencia de prueba.',403);
   await transaction(async c=>{
@@ -162,13 +165,14 @@ async function list(url:URL,a:Actor) {
   const type=url.searchParams.get('entityType') || 'work_order', id=url.searchParams.get('entityId');
   ensure(id,'entity','Select a work order / Selecciona una orden.');
   await entity(type,id);
-  const rows=await pool().query('SELECT e.id,e.entity_type,e.entity_id,e.media_type,e.mime_type,e.original_name,e.byte_length,e.note,e.upload_status,e.processing_status,e.transcript,e.detected_language,e.management_translation,e.summary,e.analysis,e.processing_error,e.is_test,e.created_at,e.uploaded_at,u.name as uploader FROM ww_ai_evidence e JOIN "User" u ON e.uploader_id=u.id WHERE e.entity_type=$1 AND e.entity_id=$2 AND (e.upload_status=\'uploaded\' OR e.uploader_id=$3) ORDER BY e.created_at DESC LIMIT 200',[type,id,a.id]);
+  const rows=await pool().query('SELECT e.id,e.entity_type,e.entity_id,e.media_type,e.mime_type,e.original_name,e.byte_length,e.note,e.upload_status,e.processing_status,e.transcript,e.detected_language,e.management_translation,e.summary,e.analysis,e.processing_error,e.is_test,e.created_at,e.uploaded_at,u.name as uploader FROM ww_ai_evidence e JOIN "User" u ON e.uploader_id=u.id WHERE e.entity_type=$1 AND e.entity_id=$2 AND (e.upload_status=\'uploaded\' OR e.uploader_id=$3) AND ($4::boolean OR e.uploader_id=$3) ORDER BY e.created_at DESC LIMIT 200',[type,id,a.id,!isInventorySession(type,id)||MANAGERS.includes(a.role)]);
   const sortouts=type==='work_order' ? (await pool().query('SELECT s.*,u.name as actor FROM ww_ai_sortouts s JOIN "User" u ON u.id=s.actor_id WHERE work_order_id=$1 ORDER BY created_at DESC LIMIT 100',[id])).rows:[];
   const outcomes=type==='work_order' ? (await pool().query('SELECT outcome FROM ww_ai_outcomes WHERE work_order_id=$1',[id])).rows:[];
   return json({evidence:rows.rows,sortouts,outcome:outcomes[0]?.outcome || 'pending'});
 }
 async function media(req:Request,url:URL,a:Actor) {
   const e=await evidenceRecord(url.searchParams.get('id'));
+  ensure(!isInventorySession(e.entity_type,e.entity_id)||e.uploader_id===a.id||MANAGERS.includes(a.role),'manager','Inventory evidence belongs to the recorder or management.',403);
   ensure(e.upload_status==='uploaded' && e.media_type!=='note','not_uploaded','File is not fully uploaded / El archivo aún no está cargado.',409);
   await transaction(c=>audit(c,a,'evidence_viewed',e.id));
   const range=byteRange(req.headers.get('range'),e.byte_length);
@@ -269,6 +273,10 @@ async function reserveModelJob(a:Actor,operation:string,id:string) {
 }
 async function modelContext(type:string,id:string,isTest:boolean) {
   const current=await entity(type,id);
+  if(isInventorySession(type,id)){
+    const [finished,raw]=await Promise.all([opsRead('skus','select=code,name,container&order=code&limit=1000'),opsRead('raw_materials','select=id,name,unit_type&order=name&limit=1000')]);
+    return {current,inventoryCountCatalog:{finished,raw},inventoryPosting:'approval_required',actionsEnabled:[]};
+  }
   const [orders,skus,observations]=await Promise.all([
     opsRead('work_orders','select=id,wo_id,type,sku_id,qty,qty_done,status,needby,assign,channel&type=eq.production&status=not.in.(done,cancelled)&order=sort_order.asc,created_at.asc&limit=50'),
     opsRead('skus','select=id,code,name,container&order=code&limit=1000'),
@@ -354,15 +362,32 @@ async function assist(a:Actor,b:Record<string,unknown>) {
     });return json({reply:result.reply,inventoryPosted:false});
   }catch(err){await pool().query("UPDATE ww_ai_chat_requests SET state='failed',updated_at=now() WHERE id=$1",[b.id]);if(job)await pool().query("UPDATE ww_ai_model_usage SET status='failed',completed_at=now() WHERE id=$1",[job]);throw err;}
 }
+async function exportInventoryCounts(a:Actor,url:URL){
+  ensure(MANAGERS.includes(a.role),'manager','Manager access required / Se requiere acceso de gerencia.',403);
+  const since=url.searchParams.get('since')||new Date(Date.now()-30*86400000).toISOString();
+  ensure(Number.isFinite(Date.parse(since))&&Date.parse(since)>=Date.now()-90*86400000,'date','Invalid or too old export window');
+  const result=await pool().query("SELECT e.id,e.entity_id,e.created_at,e.context_snapshot,e.transcript,e.note,e.processing_status,e.analysis,u.name AS uploader FROM ww_ai_evidence e JOIN \"User\" u ON u.id=e.uploader_id WHERE e.entity_type='general' AND e.entity_id LIKE 'inventory-count:%' AND NOT e.is_test AND e.upload_status='uploaded' AND e.created_at >= $1 ORDER BY e.created_at ASC,e.id ASC LIMIT 501",[since]);
+  const records=result.rows.slice(0,500).flatMap(e=>{
+    const candidates=Array.isArray(e.analysis?.inventoryCounts)?e.analysis.inventoryCounts:[];
+    return candidates.flatMap((entry:unknown,index:number)=>{
+      const parsed=countCandidate.safeParse(entry);if(!parsed.success)return [];
+      const c=parsed.data;
+      const observed=e.context_snapshot?.observedAt || null;
+      return [{countId:e.id+':'+(index+1),sessionId:e.entity_id,observedUtc:observed,kind:c.kind,sourceId:c.sourceId,product:c.spokenProduct,unit:c.unit,quantity:c.quantity,scope:c.scope,location:c.location,evidenceId:e.id,evidenceUrl:'https://wildwolf-ops.vercel.app/?aiInventory='+encodeURIComponent(e.entity_id.slice(16))+'&aiEvidence='+encodeURIComponent(e.id),sourceText:c.sourceText,submittedBy:e.uploader,status:observed?proposedStatus(c):'NEEDS_REVIEW',notes:c.notes,confidence:c.confidence,capturedAtUtc:new Date(e.created_at).toISOString()}];
+    });
+  });
+  return json({records,unprocessed:result.rows.slice(0,500).filter(e=>e.processing_status!=='complete'||!Array.isArray(e.analysis?.inventoryCounts)||!e.analysis.inventoryCounts.length).map(e=>({evidenceId:e.id,sessionId:e.entity_id,processingStatus:e.processing_status})),truncated:result.rows.length>500,inventoryPosted:false});
+}
 export async function handleAi(req:Request) {
   try {
     checkOrigin(req);
     const url=new URL(req.url), op=url.searchParams.get('op') || 'session';
-    if(op==='health' && req.method==='GET')return json({release:'ww-ai-voice-1',ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
+    if(op==='health' && req.method==='GET')return json({release:'ww-ai-voice-2-inventory',inventoryCountCapture:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
     if(op==='login' && req.method==='POST')return await login(req,await input(req));
-    if(op==='report' && req.method==='GET' && req.headers.has('x-ww-ai-report')){
+    if((op==='report'||op==='inventory-counts') && req.method==='GET' && req.headers.has('x-ww-ai-report')){
       ensure(sameSecret(req.headers.get('x-ww-ai-report') || '',process.env.WW_AI_REPORT_SECRET || ''),'report_denied','Report access denied',403);
-      return await report({id:'ww-ai-report-service',name:'Wild Wolf AI report service',role:'MANAGER',preferredLang:'EN'},url);
+      const service={id:'ww-ai-report-service',name:'Wild Wolf AI report service',role:'MANAGER',preferredLang:'EN'};
+      return op==='inventory-counts'?await exportInventoryCounts(service,url):await report(service,url);
     }
     const a=await actor(req);
     const expectedActor=url.searchParams.get('actorId');
@@ -379,6 +404,7 @@ export async function handleAi(req:Request) {
     if(op==='media' && (req.method==='GET'||req.method==='HEAD'))return await media(req,url,a);
     if(op==='report' && req.method==='GET')return await report(a,url);
     if(op==='ledger' && req.method==='GET')return await sortoutLedger(a,url);
+    if(op==='inventory-counts' && req.method==='GET')return await exportInventoryCounts(a,url);
     if(op==='chat' && req.method==='GET')return await chatHistory(a,url);
     if(req.method==='POST') {
       const b=await input(req);
