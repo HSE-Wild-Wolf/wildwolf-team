@@ -23,7 +23,7 @@ export async function workOrder(id: string) {
     material = rm[0] || null;
   }
   return { id:wo.id, workOrderId:wo.wo_id, product:sku.name || wo.sku_id, sku:sku.code || wo.sku_id,
-    target:wo.qty, completed:wo.qty_done, status:wo.status, assignedTo:wo.assign || null,
+    target:wo.qty, completed:wo.qty_done, operationType:wo.type || 'unknown', status:wo.status, assignedTo:wo.assign || null,
     channel:wo.channel, needBy:wo.needby, notes:wo.notes || '', packaging:sku.container || null,
     material:material ? { id:material.id, name:material.name, supplier:material.supplier || null,
       lot:material.supplier_lot || material.lot || null } : null,

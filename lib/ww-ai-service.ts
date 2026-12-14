@@ -270,14 +270,14 @@ async function reserveModelJob(a:Actor,operation:string,id:string) {
 async function modelContext(type:string,id:string,isTest:boolean) {
   const current=await entity(type,id);
   const [orders,skus,observations]=await Promise.all([
-    opsRead('work_orders','select=id,wo_id,sku_id,qty,qty_done,status,needby,assign,channel&status=not.in.(done,cancelled)&order=sort_order.asc,created_at.asc&limit=50'),
+    opsRead('work_orders','select=id,wo_id,type,sku_id,qty,qty_done,status,needby,assign,channel&type=eq.production&status=not.in.(done,cancelled)&order=sort_order.asc,created_at.asc&limit=50'),
     opsRead('skus','select=id,code,name,container&order=code&limit=1000'),
     pool().query("SELECT id,note,transcript,summary,analysis,context_snapshot,created_at FROM ww_ai_evidence WHERE entity_type=$1 AND entity_id=$2 AND upload_status='uploaded' AND is_test=$3 ORDER BY created_at DESC LIMIT 12",[type,id,isTest])
   ]);
   return {current,openWorkOrders:orders.map((w:Record<string,unknown>)=>{
     const s=skus.find((s:{id:string})=>s.id===w.sku_id) || {};
     return {...w,sku:s.code || w.sku_id,product:s.name || null,packaging:s.container || null};
-  }),recentEvidence:observations.rows,sourceCoverage:{openWorkOrders:orders.length<50?'open_queue':'first_50_only',productCatalog:skus.length<1000?'current_read':'first_1000_only'},sourceRetrievedAt:new Date().toISOString(),inventoryPosting:'paused',actionsEnabled:[]};
+  }),recentEvidence:observations.rows,sourceCoverage:{openWorkOrders:orders.length<50?'open_production_queue':'first_50_production_only',productCatalog:skus.length<1000?'current_read':'first_1000_only'},sourceRetrievedAt:new Date().toISOString(),inventoryPosting:'paused',actionsEnabled:[]};
 }
 async function processEvidence(a:Actor,b:Record<string,unknown>) {
   const e=await evidenceRecord(b.id);

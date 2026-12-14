@@ -57,7 +57,8 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     let data:unknown=[];
     if(table==='work_orders'){
       const id=u.searchParams.get('id')?.slice(3);
-      if(id==='wo-a'||id==='wo-b')data=[{id,wo_id:id==='wo-a'?'WW-A':'WW-B',sku_id:'sku-a',qty:200,qty_done:0,status:'active',assign:'Susy'}];
+      if(id==='wo-a'||id==='wo-b')data=[{id,wo_id:id==='wo-a'?'WW-A':'WW-B',type:id==='wo-a'?'production':'remove_goods',sku_id:'sku-a',qty:200,qty_done:0,status:'active',assign:'Susy'}];
+      if(!id && u.searchParams.has('type')){assert.equal(u.searchParams.get('type'),'eq.production','AI packing queue must exclude removal orders');assert.match(u.searchParams.get('select')!,/\btype\b/);data=[{id:'wo-a',wo_id:'WW-A',type:'production',sku_id:'sku-a',qty:200,qty_done:0,status:'active'}];}
     }
     if(table==='skus')data=[{id:'sku-a',code:'12-BULLY-8OZ',name:'12 inch Bully Sticks 8 oz',container:'Bag'}];
     return new Response(JSON.stringify(data),{headers:{'content-type':'application/json'}});
@@ -79,6 +80,7 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     assert.equal(signedEmployee.status,200);const employee=signedEmployee.headers.get('set-cookie')!.split(';')[0];
     assert.equal((await call('report',undefined,employee)).status,403);
     assert.equal((await call('context',undefined,admin,{entityId:'not-real'})).status,404);
+    assert.equal((await (await call('context',undefined,admin,{entityType:'work_order',entityId:'wo-b'})).json()).context.operationType,'remove_goods','removal context remains explicitly distinct from packing');
     const id=randomUUID();const bytes=Buffer.alloc(CHUNK_BYTES+20,17);bytes[0]=255;bytes[1]=216;bytes[2]=255;
     const manifest={id,entityType:'work_order',entityId:'wo-a',mediaType:'photo',mime:'image/jpeg',name:'verification.jpg',bytes:bytes.length,sha256:digest(bytes),note:'',isTest:true};
     assert.equal((await call('manifest',{...manifest,actorId:'employee'},admin)).status,403,'another person cookie cannot create a queued original');
