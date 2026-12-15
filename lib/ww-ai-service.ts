@@ -11,6 +11,7 @@ import {shippingCopyAuthorizations} from './ww-ai-shipping-copy-service';
 import {copyActions,copyRoute,copyReply,readCopyPrinters} from './ww-ai-copy-action';
 import {copyIntentCandidate,classifyCurrentCopyRequest} from './ww-ai-copy-intent';
 import {attendanceReadiness} from './ww-ai-attendance-readiness';
+import {readMediaCapacity} from './ww-ai-media-capacity';
 import {voiceRequests,type VoiceRequestBinding} from './ww-ai-voice-request';
 import { aiConfigured, analyzeEvidence, transcribe, assistEmployee } from './ww-ai-model';
 import { isInventorySession, countCandidate, proposedStatus, observedTime } from './ww-ai-counts';
@@ -697,6 +698,10 @@ export async function handleAi(req:Request) {
       const token=(req.headers.get('cookie') || '').match(/ww_ai_session=([a-f0-9]+)/)?.[1];
       if(token)await pool().query('DELETE FROM ww_ai_sessions WHERE token_hash=$1',[digest(token)]);
       return json({signedOut:true},200,{'Set-Cookie':`${COOKIE}=; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=0`});
+    }
+    if(op==='media-capacity' && req.method==='GET'){
+      ensure(MANAGERS.includes(a.role),'media_capacity_manager','Manager access required / Se requiere acceso de gerencia.',403);
+      return json(await readMediaCapacity({query:sql=>pool().query(sql)},process.env.WW_AI_STORAGE_BUDGET_BYTES));
     }
     if(op==='attendance-readiness' && req.method==='GET'){
       ensure(MANAGERS.includes(a.role),'attendance_manager','Manager access required / Se requiere acceso de gerencia.',403);
