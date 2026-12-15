@@ -12,6 +12,7 @@ import {copyActions,copyRoute,copyReply,readCopyPrinters} from './ww-ai-copy-act
 import {copyIntentCandidate,classifyCurrentCopyRequest} from './ww-ai-copy-intent';
 import {attendanceReadiness} from './ww-ai-attendance-readiness';
 import {readMediaCapacity} from './ww-ai-media-capacity';
+import {readDatabaseSize} from './ww-ai-database-size';
 import {voiceRequests,type VoiceRequestBinding} from './ww-ai-voice-request';
 import { aiConfigured, analyzeEvidence, transcribe, assistEmployee } from './ww-ai-model';
 import { isInventorySession, countCandidate, proposedStatus, observedTime } from './ww-ai-counts';
@@ -702,6 +703,11 @@ export async function handleAi(req:Request) {
     if(op==='media-capacity' && req.method==='GET'){
       ensure(MANAGERS.includes(a.role),'media_capacity_manager','Manager access required / Se requiere acceso de gerencia.',403);
       return json(await readMediaCapacity({query:sql=>pool().query(sql)},process.env.WW_AI_STORAGE_BUDGET_BYTES));
+    }
+    if(op==='database-size' && req.method==='GET'){
+      ensure(MANAGERS.includes(a.role),'database_size_manager','Manager access required / Se requiere acceso de gerencia.',403);
+      const result=await readDatabaseSize({query:sql=>pool().query(sql)});
+      return json(result,result.status==='available'?200:503);
     }
     if(op==='attendance-readiness' && req.method==='GET'){
       ensure(MANAGERS.includes(a.role),'attendance_manager','Manager access required / Se requiere acceso de gerencia.',403);
