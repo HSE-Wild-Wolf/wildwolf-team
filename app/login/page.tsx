@@ -4,10 +4,12 @@ import { db } from "@/lib/db";
 import { getSession } from "@/lib/auth";
 import { redirect } from "next/navigation";
 import LoginForm from "./login-form";
+import { loginDestination } from "@/lib/login-destination";
 
-export default async function LoginPage() {
+export default async function LoginPage({searchParams}:{searchParams:Promise<{next?:string|string[]}>}) {
+  const returnTo = loginDestination((await searchParams).next);
   const session = await getSession();
-  if (session) redirect("/");
+  if (session) redirect(returnTo);
 
   const rawUsers = await db.user.findMany({
     where: { active: true },
@@ -37,7 +39,7 @@ export default async function LoginPage() {
             No sign-in profiles yet. Ask your admin to set one up from Team.
           </p>
         ) : (
-          <LoginForm users={users} />
+          <LoginForm users={users} returnTo={returnTo} />
         )}
         <p className="text-center mt-6">
           <Link href="/" className="text-sm text-neutral-500 hover:text-neutral-300">

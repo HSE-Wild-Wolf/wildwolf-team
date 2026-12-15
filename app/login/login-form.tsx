@@ -3,10 +3,11 @@ import { useActionState, useState } from "react";
 import { loginAction, type LoginState } from "@/lib/actions/auth";
 type UserOption = { id:string; name:string };
 const initialState:LoginState = {};
-export default function LoginForm({users}:{users:UserOption[]}){
+export default function LoginForm({users,returnTo="/"}:{users:UserOption[];returnTo?:string}){
   const [state,formAction,pending]=useActionState(loginAction,initialState);
   const [selected,setSelected]=useState("");
   return <form action={formAction} className="bg-neutral-900 rounded-lg p-6 space-y-5 border border-neutral-800">
+    <input type="hidden" name="returnTo" value={returnTo} />
     <div><label htmlFor="employee-name" className="block text-sm font-medium text-neutral-300 mb-2">Your name / Tu nombre</label>
       <select id="employee-name" name="userId" value={selected} onChange={e=>setSelected(e.target.value)} required className="w-full rounded-lg bg-neutral-800 border border-neutral-700 text-black px-3 py-3 text-base focus:outline-none focus:ring-2 focus:ring-orange-500">
         <option value="" disabled>Select your name / Elige tu nombre</option>

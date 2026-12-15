@@ -1,9 +1,10 @@
 import AppShell from "@/components/app-shell";
-import { requireUser } from "@/lib/auth";
+import { getCurrentUser } from "@/lib/auth";
+import { redirect } from "next/navigation";
 import AlertForm from "./alert-form";
 
 export default async function NewAlertPage() {
-  await requireUser();
+  if (!(await getCurrentUser())) redirect("/login?next=/inventory/new");
 
   return (
     <AppShell>
