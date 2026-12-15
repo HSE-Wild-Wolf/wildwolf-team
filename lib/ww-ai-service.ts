@@ -378,7 +378,7 @@ async function previewCopyIntent(a:Actor,b:Record<string,unknown>,spokenDigits=f
 }
 const VOICE_COPY_EXECUTION_ENABLED=false;
 const voiceCopyDispatchEnabled=()=>VOICE_COPY_EXECUTION_ENABLED&&typedCopyDispatchEnabled()&&process.env.WW_AI_VOICE_COPY_DISABLED!=='1';
-type VoiceSource={evidenceId:string;sourceHash:string;transcriptHash:string};
+type VoiceSource={evidenceId:string;sourceHash:string;transcriptHash:string;targetOrderId:string|null};
 type CopyCaller={allowShippingCopy:boolean;sessionHash:string;voiceSource?:VoiceSource;dispatchAuthority?:boolean;deadline?:number};
 async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowShippingCopy:false,sessionHash:''}) {
   ensure(uuid(b.id),'request_id','Invalid question ID');
@@ -403,7 +403,7 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
     if(inserted.rows.length)await audit(c,a,'assist_caller_bound',String(b.id),{...scope,dispatchAuthority});
     else{
       const saved=(await c.query("SELECT details FROM ww_ai_audit WHERE action='assist_caller_bound' AND actor_id=$1 AND entity_id=$2 ORDER BY created_at ASC LIMIT 1",[a.id,b.id])).rows[0]?.details||{mode:'read_only',shippingRoute:null};
-      ensure(saved.mode===scope.mode&&(saved.sessionHash??null)===scope.sessionHash&&JSON.stringify(saved.voiceSource?{evidenceId:saved.voiceSource.evidenceId,sourceHash:saved.voiceSource.sourceHash,transcriptHash:saved.voiceSource.transcriptHash}:null)===JSON.stringify(caller.voiceSource??null)&&JSON.stringify(copyRoute(saved.shippingRoute))===JSON.stringify(route),'caller_conflict','This request belongs to its original read-only or print destination context. Start a new message / Inicia un mensaje nuevo.',409);
+      ensure(saved.mode===scope.mode&&(saved.sessionHash??null)===scope.sessionHash&&JSON.stringify(saved.voiceSource?{evidenceId:saved.voiceSource.evidenceId,sourceHash:saved.voiceSource.sourceHash,transcriptHash:saved.voiceSource.transcriptHash,targetOrderId:saved.voiceSource.targetOrderId??null}:null)===JSON.stringify(caller.voiceSource??null)&&JSON.stringify(copyRoute(saved.shippingRoute))===JSON.stringify(route),'caller_conflict','This request belongs to its original read-only or print destination context. Start a new message / Inicia un mensaje nuevo.',409);
       dispatchAuthority=saved.dispatchAuthority===true;
       if(prior.state==='complete')return {reply:prior.reply,dispatchAuthority};
       ensure(prior.state==='failed'||new Date(prior.updated_at).getTime()<Date.now()-120000,'processing','Your question is already processing / Tu pregunta ya se está procesando.',409);
@@ -424,7 +424,10 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
   }
   async function finishVoicePreview(plan:Awaited<ReturnType<typeof classifyCurrentCopyRequest>>){
     const es=language==='es';
-    const reply=plan.decision==='clarify'?copyReply('reference_required',null,null,language):
+    const target=caller.voiceSource?.targetOrderId;
+    const needsTarget=plan.decision==='execute'&&(!target||target!==plan.orderId);
+    const reply=needsTarget?(es?'Escribe el pedido exacto de TikTok junto al destino de impresión y graba la solicitud de nuevo. El número hablado debe coincidir. No se envió ninguna impresión.':'Enter the exact TikTok order beside the print destination, then record the request again. The spoken number must match. No print was sent.'):
+      plan.decision==='clarify'?copyReply('reference_required',null,null,language):
       isTest&&plan.decision==='execute'?(es?'Grabación de prueba entendida: copia existente de TikTok para el pedido '+plan.orderId+'. No se envió ninguna impresión ni se compró franqueo.':'Test recording understood: existing TikTok copy for order '+plan.orderId+'. No print was sent or postage purchased.'):
       es?'La grabación se conserva sin enviar ninguna impresión ni comprar franqueo.':'The recording is retained without sending a print or purchasing postage.';
     const voiceCopyPreview={plan,executionEnabled:false};
@@ -453,6 +456,7 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
       const plan=await classifyCurrentCopyRequest(message,language,deadline,{spokenDigits:voice});
       if(plan.decision==='clarify')return await finishCopy({reply:copyReply('reference_required',null,null,language),shippingCopy:{version:1,status:'reference_required',requestId:b.id,postagePurchased:false,physicalPrintVerified:false}});
       if(plan.decision==='execute'){
+        if(voice&&(!caller.voiceSource?.targetOrderId||plan.orderId!==caller.voiceSource.targetOrderId))return await finishCopy({reply:language==='es'?'El pedido hablado no coincide con el pedido elegido antes de grabar. Revisa el número y graba otra solicitud. No se envió ninguna impresión.':'The spoken order does not match the order entered before recording. Check the number and record a new request. No print was sent.',shippingCopy:{version:1,status:'reference_required',requestId:b.id,postagePurchased:false,physicalPrintVerified:false}});
         const result=await actions.execute({requestId:String(b.id),actorId:a.id,entityType:type,entityId:id,sessionHash:caller.sessionHash,route,language,deadline,plan});
         // Deterministic receipt, never a second model's assertion of success.
         return await finishCopy(result);
@@ -501,8 +505,13 @@ function recordedVoice(a:Actor){
     }
   });
 }
+function voiceTarget(value:unknown):string|null{
+  if(value===undefined||value===null)return null;
+  ensure(typeof value==='string'&&/^\d{15,20}$/.test(value),'voice_order','Enter one exact TikTok order number for voice printing.',400);
+  return value;
+}
 function sameVoiceInput(b:Record<string,unknown>,saved:VoiceRequestBinding){
-  ensure(b.evidenceId===saved.evidenceId&&b.entityType===saved.entityType&&b.entityId===saved.entityId&&b.isTest===saved.isTest&&JSON.stringify(copyRoute(b.shippingRoute))===JSON.stringify(copyRoute(saved.route)),
+  ensure(b.evidenceId===saved.evidenceId&&b.entityType===saved.entityType&&b.entityId===saved.entityId&&b.isTest===saved.isTest&&voiceTarget(b.shippingOrderId)===(saved.targetOrderId??null)&&JSON.stringify(copyRoute(b.shippingRoute))===JSON.stringify(copyRoute(saved.route)),
     'voice_context','This request belongs to its original recording and destination / Esta solicitud pertenece a su grabación y destino originales.',409);
 }
 async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:string){
@@ -515,7 +524,8 @@ async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:stri
     ensure(!isInventorySession(type,id),'voice_context','Use the inventory recording workflow for counts.',400);
     await entity(type,id);
     ensure(aiConfigured(),'ai_not_configured','Voice processing is unavailable; use a saved note.',503);
-    const saved=await requests.reserve({...identity,evidenceId:String(b.evidenceId),entityType:type,entityId:id,route:copyRoute(b.shippingRoute),isTest,dispatchAuthority:!isTest&&voiceCopyDispatchEnabled()});
+    const targetOrderId=voiceTarget(b.shippingOrderId);
+    const saved=await requests.reserve({...identity,evidenceId:String(b.evidenceId),entityType:type,entityId:id,route:copyRoute(b.shippingRoute),targetOrderId,isTest,dispatchAuthority:!isTest&&!!targetOrderId&&voiceCopyDispatchEnabled()});
     return json({id:saved.requestId,evidenceId:saved.evidenceId,expiresAt:saved.expiresAt,executionEnabled:saved.dispatchAuthority},201);
   }
   const before=await requests.read(identity);
@@ -556,7 +566,7 @@ async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:stri
   });
   if(!claimed)return await voiceStatus();
   const response=await assist(a,{id:saved.requestId,entityType:saved.entityType,entityId:saved.entityId,message:original.message,isTest:saved.isTest,shippingRoute:saved.route,language:b.language},{
-    allowShippingCopy:true,sessionHash:identity.sessionHash,voiceSource:{evidenceId:saved.evidenceId,sourceHash:original.sourceHash!,transcriptHash:original.transcriptHash!},dispatchAuthority:saved.dispatchAuthority,deadline
+    allowShippingCopy:true,sessionHash:identity.sessionHash,voiceSource:{evidenceId:saved.evidenceId,sourceHash:original.sourceHash!,transcriptHash:original.transcriptHash!,targetOrderId:saved.targetOrderId??null},dispatchAuthority:saved.dispatchAuthority,deadline
   });
   return json({...await response.json(),id:saved.requestId,evidenceId:saved.evidenceId,transcript:original.message,status:'complete'},response.status);
 }
@@ -661,7 +671,7 @@ export async function handleAi(req:Request) {
       if(voice){
         const records=(await pool().query("SELECT action,details FROM ww_ai_audit WHERE actor_id=$1 AND entity_id=$2 AND action IN ('voice_request_reserved','voice_request_transcribed','voice_request_assist_started') ORDER BY id ASC",[authorization.binding.actorId,authorization.binding.requestId])).rows;
         const reserved=records.find(r=>r.action==='voice_request_reserved')?.details,canonical=records.find(r=>r.action==='voice_request_transcribed')?.details,started=records.find(r=>r.action==='voice_request_assist_started')?.details;
-        voiceAllowed=voiceCopyDispatchEnabled()&&reserved?.dispatchAuthority===true&&reserved?.sessionHash===source.sessionHash&&reserved?.evidenceId===source.voiceSource?.evidenceId&&canonical?.sourceHash===source.voiceSource?.sourceHash&&canonical?.transcriptHash===source.voiceSource?.transcriptHash&&started?.sourceHash===canonical?.sourceHash&&started?.transcriptHash===canonical?.transcriptHash&&Date.now()<Date.parse(reserved?.expiresAt);
+        voiceAllowed=voiceCopyDispatchEnabled()&&reserved?.dispatchAuthority===true&&reserved?.sessionHash===source.sessionHash&&reserved?.evidenceId===source.voiceSource?.evidenceId&&canonical?.sourceHash===source.voiceSource?.sourceHash&&canonical?.transcriptHash===source.voiceSource?.transcriptHash&&started?.sourceHash===canonical?.sourceHash&&started?.transcriptHash===canonical?.transcriptHash&&reserved?.targetOrderId===authorization.binding.orderId&&source.voiceSource?.targetOrderId===authorization.binding.orderId&&Date.now()<Date.parse(reserved?.expiresAt);
       }
       return json({...authorization,dispatchAllowed:authorization.dispatchAllowed&&typedCopyDispatchEnabled()&&voiceAllowed});
     }

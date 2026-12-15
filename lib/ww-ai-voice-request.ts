@@ -8,7 +8,7 @@ const hash=(value:Buffer|string)=>createHash('sha256').update(value).digest('hex
 const uuid=z.string().regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i).transform(v=>v.toLowerCase());
 const clean=(max:number)=>z.string().min(1).max(max).refine(v=>v===v.trim()&&!/[\x00-\x1f\x7f]/.test(v));
 const inputSchema=z.object({requestId:uuid,evidenceId:uuid,actorId:clean(100),sessionHash:z.string().regex(/^[a-f0-9]{64}$/),
- entityType:z.enum(['general','work_order']),entityId:clean(100),route:copyRouteSchema.nullable(),isTest:z.boolean(),dispatchAuthority:z.boolean()}).strict();
+ entityType:z.enum(['general','work_order']),entityId:clean(100),route:copyRouteSchema.nullable(),isTest:z.boolean(),dispatchAuthority:z.boolean(),targetOrderId:z.string().regex(/^\d{15,20}$/).nullable().optional()}).strict();
 export type VoiceRequestInput=z.input<typeof inputSchema>;
 export type VoiceRequestBinding=z.output<typeof inputSchema>&{version:1;createdAt:string;expiresAt:string};
 export type VoiceRequestIdentity={requestId:string;actorId:string;sessionHash:string};
@@ -19,18 +19,20 @@ type Database={query:(sql:string,args?:unknown[])=>Promise<{rows:Record<string,a
 type Dependencies={database:Database;transaction:<T>(run:(db:Database)=>Promise<T>)=>Promise<T>;
  transcribe:(bytes:Buffer,mime:string,name:string,deadline:number)=>Promise<string>;now?:()=>number};
 const identitySchema=z.object({requestId:uuid,actorId:clean(100),sessionHash:z.string().regex(/^[a-f0-9]{64}$/)}).strict();
-function normalize(value:unknown){
+function normalize(value:unknown,allowLegacyTarget=false){
  const p=inputSchema.safeParse(value);ensure(p.success,'voice_request_binding','Invalid fresh voice request.',400);
  const v=p.data;
+ ensure(!Object.hasOwn(v,'targetOrderId')||v.targetOrderId!==undefined,'voice_request_target','Target order must be explicit or null.',400);
+ ensure(!v.dispatchAuthority||typeof v.targetOrderId==='string'||allowLegacyTarget&&!Object.hasOwn(v,'targetOrderId'),'voice_request_target','An independently supplied exact order is required before a voice action can be authorized.',403);
  ensure(v.requestId!==v.evidenceId&&(v.entityType!=='general'||v.entityId==='warehouse'),'voice_request_binding','Invalid fresh voice context.',400);
  ensure(!/^ww-ai-verification-/i.test(v.actorId)||v.isTest,'voice_request_test','Verification recordings must remain test evidence.',403);
  ensure(!v.dispatchAuthority||!v.isTest&&!/^ww-ai-verification-/i.test(v.actorId),'voice_request_test','Test recordings cannot authorize actions.',403);
  return {requestId:v.requestId,evidenceId:v.evidenceId,actorId:v.actorId,sessionHash:v.sessionHash,
-  entityType:v.entityType,entityId:v.entityId,route:copyRoute(v.route),isTest:v.isTest,dispatchAuthority:v.dispatchAuthority};
+  entityType:v.entityType,entityId:v.entityId,route:copyRoute(v.route),isTest:v.isTest,dispatchAuthority:v.dispatchAuthority,...(Object.hasOwn(v,'targetOrderId')?{targetOrderId:v.targetOrderId}:{})};
 }
 function binding(value:unknown):VoiceRequestBinding{
  ensure(!!value&&typeof value==='object'&&!Array.isArray(value),'voice_request_binding','Invalid saved voice request.',409);
- const raw=value as Record<string,unknown>,{version,createdAt,expiresAt,...input}=raw,v=normalize(input);
+ const raw=value as Record<string,unknown>,{version,createdAt,expiresAt,...input}=raw,v=normalize(input,true);
  ensure(version===VERSION&&typeof createdAt==='string'&&typeof expiresAt==='string'&&
   Number.isFinite(Date.parse(createdAt))&&Date.parse(expiresAt)-Date.parse(createdAt)===TTL,'voice_request_binding','Invalid saved voice request.',409);
  return {version:1,...v,createdAt,expiresAt};
@@ -99,7 +101,7 @@ export function voiceRequests(deps:Dependencies){
    const previous=(await db.query("SELECT details FROM ww_ai_audit WHERE action='voice_request_reserved' AND entity_id=$1 ORDER BY id ASC LIMIT 1",[b.requestId])).rows[0];
    if(previous){
     const original=binding(previous.details);
-    ensure(JSON.stringify(normalize(originalInput(original)))===JSON.stringify(v),'voice_request_conflict','Voice request ID already belongs to another recording or context.',409);
+    ensure(JSON.stringify(normalize(originalInput(original),true))===JSON.stringify(v),'voice_request_conflict','Voice request ID already belongs to another recording or context.',409);
     const saved=await state(db,original);ensure(!['failed','cancelled'].includes(saved.state),'voice_request_finished','This recording cannot be restarted.',409);return original;
    }
    const reused=(await db.query("SELECT entity_id FROM ww_ai_audit WHERE action='voice_request_reserved' AND details->>'evidenceId'=$1 LIMIT 1",[b.evidenceId])).rows;

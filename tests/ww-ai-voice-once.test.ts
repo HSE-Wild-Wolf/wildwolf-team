@@ -11,7 +11,7 @@ import {shippingCopyAuthorizations} from '../lib/ww-ai-shipping-copy-service';
 import {verifyShippingCopyTicket} from '../lib/ww-ai-shipping-copy';
 
 const USER='synthetic-voice-once',TOKEN='a'.repeat(64),SECRET='synthetic-voice-once-secret-only';
-const ORDER='1730000000000000001',TRACK='1Z1234567890123456';
+const ORDER='1732904685127346081',TRACK='1Z1234567890123456';
 const MESSAGE='Print an existing TikTok label copy for order '+ORDER+'.';
 const ROUTE={version:1 as const,requestedPrinterId:11,printerId:22,station:'Synthetic Voice Once Station'};
 const WAV=Buffer.concat([Buffer.from('RIFF'),Buffer.from([40,0,0,0]),Buffer.from('WAVEfmt '),Buffer.alloc(32)]);
@@ -67,7 +67,7 @@ async function fixture(options:{failGeneric?:boolean;failChatInsert?:boolean;tra
   }
   calls.unexpected++;throw Error('Unexpected mocked request');
  };
- const body=(isTest=true)=>({id:randomUUID(),evidenceId:randomUUID(),entityType:'general',entityId:'warehouse',shippingRoute:{...ROUTE},isTest,language:'en'});
+ const body=(isTest=true)=>({id:randomUUID(),evidenceId:randomUUID(),entityType:'general',entityId:'warehouse',shippingRoute:{...ROUTE},shippingOrderId:ORDER as string|null,isTest,language:'en'});
  const call=async(b:Record<string,unknown>,op:string)=>{
   const response=await handleAi(new Request('http://localhost:3000/api/wild-wolf-ai?op='+op,{method:'POST',headers:{
    origin:'http://localhost:3000',cookie:'ww_ai_session='+TOKEN,'content-type':'application/json'},body:JSON.stringify({actorId:USER,...b})}));
@@ -110,7 +110,7 @@ test('a submission claim followed by pre-chat failure is never restarted by anot
 test('old canonical audio with no prior assist cannot start a new submission after the fresh window',async()=>{
  const f=await fixture();
  try{
-  const b=f.body(),past=Date.now()-200000;
+  const b={...f.body(),shippingOrderId:null},past=Date.now()-200000;
   const helper=voiceRequests({database:f.database,transaction:f.transaction,now:()=>past,transcribe:async()=>MESSAGE});
   await helper.reserve({requestId:b.id,evidenceId:b.evidenceId,actorId:USER,sessionHash:digest(TOKEN),entityType:'general',entityId:'warehouse',route:ROUTE,isTest:true,dispatchAuthority:false});
   await f.upload(b);await helper.finish({requestId:b.id,actorId:USER,sessionHash:digest(TOKEN)},past+45000);

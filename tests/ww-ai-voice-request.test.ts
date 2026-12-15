@@ -22,8 +22,8 @@ async function fixture(options:Record<string,any>={}){
  await ready;const actorId=options.actorId||'synthetic-voice-'+(++number),requestId=randomUUID(),evidenceId=randomUUID(),sessionHash=sha(actorId+requestId);
  await db.query('INSERT INTO "User" VALUES($1,$2,$3,$4,null,true) ON CONFLICT(id) DO NOTHING',[actorId,'Synthetic Voice','MANAGER','EN']);
  await db.query("INSERT INTO ww_ai_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '1 day')",[sessionHash,actorId]);
- const input:VoiceRequestInput={requestId,evidenceId,actorId,sessionHash,entityType:'general',entityId:'warehouse',route:route(),isTest:options.isTest??false,dispatchAuthority:options.dispatchAuthority??true};
- const identity={requestId,actorId,sessionHash},bytes=wav(),message='Please print an existing label copy for TikTok order 1730000000000000001.';
+ const input:VoiceRequestInput={requestId,evidenceId,actorId,sessionHash,entityType:'general',entityId:'warehouse',route:route(),isTest:options.isTest??false,dispatchAuthority:options.dispatchAuthority??true,targetOrderId:Object.hasOwn(options,'targetOrderId')?options.targetOrderId:'1732904685127346081'};
+ const identity={requestId,actorId,sessionHash},bytes=wav(),message='Please print an existing label copy for TikTok order 1732904685127346081.';
  let now=Date.now(),lostCommit=false,canonicalInserted=false;const calls={asr:0},events:string[]=[];
  const query=async(sql:string,args:unknown[]=[])=>{
   events.push(sql);
@@ -62,7 +62,7 @@ test('fresh reservation is immutable, canonical, three minutes and records disab
  assert.equal(Date.parse(binding.expiresAt)-Date.parse(binding.createdAt),180000);assert.equal(binding.dispatchAuthority,false);
  assert.deepEqual(binding.route,route());assert.equal((await f.service.read(f.identity)).state,'pending');
  f.advance(30000);assert.deepEqual(await f.service.reserve(f.input),binding);
- for(const change of [{dispatchAuthority:true},{route:{...route(),printerId:33}},{evidenceId:randomUUID()},{sessionHash:sha('different')},{entityType:'work_order',entityId:'other'}]){
+ for(const change of [{dispatchAuthority:true},{targetOrderId:'2732904685127346082'},{route:{...route(),printerId:33}},{evidenceId:randomUUID()},{sessionHash:sha('different')},{entityType:'work_order',entityId:'other'}]){
   await assert.rejects(f.service.reserve({...f.input,...change} as VoiceRequestInput),rejected(409));
  }
  assert.equal((await f.actions()).filter(r=>r.action==='voice_request_reserved').length,1);
@@ -181,4 +181,39 @@ test('conflicting pre-existing transcript is never overwritten or promoted as ca
  assert.equal((await f.service.read(f.identity)).state,'failed');assert.equal(f.calls.asr,1);
  assert.equal((await db.query<Record<string,any>>('SELECT transcript FROM ww_ai_evidence WHERE id=$1',[f.input.evidenceId])).rows[0].transcript,'different retained transcript');
  assert.equal((await f.actions()).some(row=>row.action==='voice_request_transcribed'),false);
+});
+
+test('new dispatch authority requires an exact independent target; null/absent targets stay read-only and immutable',async()=>{
+ const f=await fixture();
+ const {targetOrderId,...withoutTarget}=f.input;
+ void targetOrderId;
+ await assert.rejects(f.service.reserve(withoutTarget),rejected(403));
+ await assert.rejects(f.service.reserve({...f.input,targetOrderId:null}),rejected(403));
+ await assert.rejects(f.service.reserve({...f.input,targetOrderId:1732904685127346081} as unknown as VoiceRequestInput),rejected(400));
+ const readonly=await fixture({dispatchAuthority:false,targetOrderId:null});
+ const binding=await readonly.service.reserve(readonly.input);
+ assert.equal(Object.hasOwn(binding,'targetOrderId'),true);assert.equal(binding.targetOrderId,null);
+ await assert.rejects(readonly.service.reserve({...readonly.input,targetOrderId:'1732904685127346081'}),rejected(409));
+ assert.equal((await readonly.service.read(readonly.identity)).binding.targetOrderId,null);
+});
+
+test('historical targetless reservations and canonical audit hashes remain readable without backfill or authority promotion',async()=>{
+ const f=await fixture();
+ const {targetOrderId,...legacyInput}=f.input;void targetOrderId;
+ const legacy={version:1,...legacyInput,createdAt:new Date(f.now()).toISOString(),expiresAt:new Date(f.now()+180000).toISOString()};
+ const legacyHash=sha(JSON.stringify(legacy));
+ await db.query('INSERT INTO ww_ai_audit(actor_id,action,entity_id,details) VALUES($1,$2,$3,$4::jsonb)',
+  [f.input.actorId,'voice_request_reserved',f.input.requestId,JSON.stringify(legacy)]);
+ const pending=await f.service.read(f.identity);
+ assert.equal(pending.state,'pending');assert.equal(Object.hasOwn(pending.binding,'targetOrderId'),false);
+ assert.equal(JSON.stringify(pending.binding),JSON.stringify(legacy),'Old canonical property order/hash stays exact');
+ await db.query('INSERT INTO ww_ai_audit(actor_id,action,entity_id,details) VALUES($1,$2,$3,$4::jsonb)',
+  [f.input.actorId,'voice_request_transcribed',f.input.requestId,JSON.stringify({version:1,evidenceId:f.input.evidenceId,bindingHash:legacyHash,
+   message:f.message,transcriptHash:sha(f.message),sourceHash:sha(f.bytes)})]);
+ const complete=await f.service.read(f.identity);
+ assert.equal(complete.state,'complete');assert.equal(complete.message,f.message);assert.equal(Object.hasOwn(complete.binding,'targetOrderId'),false);
+ f.advance(300000);assert.deepEqual(await f.service.finish(f.identity,f.now()+45000),complete);assert.equal(f.calls.asr,0);
+ await assert.rejects(f.service.reserve(f.input),rejected(409));
+ const records=await f.actions();assert.equal(records.length,2);assert.equal(Object.hasOwn(records[0].details,'targetOrderId'),false);
+ assert.equal(records[1].details.bindingHash,legacyHash);
 });

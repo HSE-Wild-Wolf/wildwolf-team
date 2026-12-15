@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {classifyCurrentCopyRequest} from '../lib/ww-ai-copy-intent';
-const ORDER='1730000000000000001';
+const ORDER='1732904685127346081';
 const en=['zero','one','two','three','four','five','six','seven','eight','nine'],es=['cero','uno','dos','tres','cuatro','cinco','seis','siete','ocho','nueve'];
 const words=(map:string[])=>[...ORDER].map(n=>map[+n]).join(' ');
 async function fixture(run:(f:{calls:any[];set:(p:Record<string,unknown>)=>void})=>Promise<void>){
@@ -46,5 +46,20 @@ test('partial, shorthand, quoted, negated and corrected spoken requests cannot b
    'Print the existing TikTok label for order '+ORDER+' or order one seven three.'
   ])assert.notEqual((await classifyCurrentCopyRequest(message,'en',Date.now()+20000,{spokenDigits:true})).decision,'execute');
   assert.equal(f.calls.length,0,'conservative source exclusions run before any semantic model');
+ });
+});
+
+test('repetitive ASR digit references clarify before a model while exact typed references retain existing behavior',async()=>{
+ await fixture(async f=>{
+  const repeated='1730000000000000001',message='Print the existing TikTok label copy for order '+repeated+'.';
+  f.set({orderId:repeated});
+  assert.equal((await classifyCurrentCopyRequest(message,'en',Date.now()+20000)).decision,'execute');
+  const before=f.calls.length;
+  for(const current of [
+   message,
+   'Print the existing TikTok label copy for order '+[...repeated].map(n=>en[+n]).join(' ')+'.',
+   'Imprime la etiqueta existente de TikTok del pedido '+[...repeated].map(n=>es[+n]).join(' ')+'.'
+  ])assert.equal((await classifyCurrentCopyRequest(current,'en',Date.now()+20000,{spokenDigits:true})).decision,'clarify');
+  assert.equal(f.calls.length,before);
  });
 });

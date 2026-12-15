@@ -69,6 +69,12 @@ export async function classifyCurrentCopyRequest(message:string,language:string,
   const excluded=exclusion(message);if(excluded)return excluded;
   const spoken=options.spokenDigits?spokenOrderReferences(message):{references:[],ambiguous:false};
   if(spoken.ambiguous)return clarify();
+  // Live ASR acceptance dropped zeros in long repeated runs. Never reconstruct
+  // their count or let a plausible but different order number authorize a copy.
+  if(options.spokenDigits){
+    const numeric=Array.from(message.matchAll(/(?:^|[^A-Z0-9])(\d{15,20})(?=$|[^A-Z0-9])/gi),m=>m[1]);
+    if([...numeric,...spoken.references.map(r=>r.orderId)].some(id=>/(\d)\1{3}/.test(id)))return clarify();
+  }
   try{
     const result=await request('responses',{
       model:process.env.WW_AI_ASSIST_MODEL||'gpt-6.3-astra',reasoning:{effort:'medium'},store:false,max_output_tokens:900,

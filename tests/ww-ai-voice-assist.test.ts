@@ -8,7 +8,7 @@ import {handleAi,installAiTestPool} from '../lib/ww-ai-service';
 import {digest} from '../lib/ww-ai-rules';
 import {verifyShippingCopyTicket,issueShippingCopyTicket} from '../lib/ww-ai-shipping-copy';
 
-const ORDER='1730000000000000001',TRACK='1Z1234567890123456',secret='synthetic-copy-assist-secret-only';
+const ORDER='1732904685127346081',TRACK='1Z1234567890123456',secret='synthetic-copy-assist-secret-only';
 const route={version:1,requestedPrinterId:11,printerId:22,station:'Synthetic Pack Station'};
 const EN='Print the existing TikTok label copy for '+ORDER+'.';
 const ES='Imprime una copia de la lista de empaque de TikTok del pedido '+ORDER+'.';
@@ -65,7 +65,8 @@ async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean}={}){
         const supplied=JSON.parse(body.input[0].content[0].text),message=supplied.currentMessage;
         assert.deepEqual(Object.keys(supplied),supplied.spokenOrderReferences?['currentMessage','spokenOrderReferences']:['currentMessage']);
         const document=/lista de empaque|packing slip/i.test(message)?'slip':'label';
-        return Response.json({status:'completed',output:[{type:'message',status:'completed',content:[{type:'output_text',text:JSON.stringify({decision:'execute',document,orderId:ORDER,tracking:null,authorizationText:message,reason:'explicit_copy'})}]}]});
+        const proposedOrder=supplied.spokenOrderReferences?.[0]?.orderId||message.match(/\d{15,20}/)?.[0]||ORDER;
+        return Response.json({status:'completed',output:[{type:'message',status:'completed',content:[{type:'output_text',text:JSON.stringify({decision:'execute',document,orderId:proposedOrder,tracking:null,authorizationText:message,reason:'explicit_copy'})}]}]});
       }
       calls.genericModel++;events.push('GENERIC_MODEL');
       return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:'Read-only response. No print was sent.'}]}]});
@@ -117,7 +118,7 @@ async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean}={}){
 }
 
 const wav=Buffer.concat([Buffer.from('RIFF'),Buffer.from([40,0,0,0]),Buffer.from('WAVEfmt '),Buffer.alloc(32)]);
-const voiceBody=(f:any,changes:Record<string,unknown>={})=>({...f.request(),evidenceId:randomUUID(),...changes});
+const voiceBody=(f:any,changes:Record<string,unknown>={})=>({...f.request(),evidenceId:randomUUID(),shippingOrderId:ORDER,...changes});
 async function uploadVoice(f:any,b:Record<string,unknown>){
  const r=await f.call({id:b.evidenceId,entityType:b.entityType,entityId:b.entityId,mediaType:'audio',mime:'audio/wav',bytes:wav.length,sha256:digest(wav),name:'synthetic-voice.wav',note:'',isTest:b.isTest},'a','manifest');
  assert.equal(r.response.status,200,JSON.stringify(r.body));
@@ -147,7 +148,7 @@ test('voice source, actor, session, route, cancellation and archived audio guard
  const f=await fixture();
  try{
   const b=voiceBody(f);assert.equal((await f.call(b,'a','voice-reserve')).response.status,201);
-  for(const [changed,user] of [[b,'b'],[b,'aOtherSession'],[{...b,evidenceId:randomUUID()},'a'],[{...b,shippingRoute:{...route,printerId:99}},'a'],[{...b,isTest:true},'a']] as const){
+  for(const [changed,user] of [[b,'b'],[b,'aOtherSession'],[{...b,evidenceId:randomUUID()},'a'],[{...b,shippingRoute:{...route,printerId:99}},'a'],[{...b,isTest:true},'a'],[{...b,shippingOrderId:'1732904685127346082'},'a']] as const){
    const r=await f.call(changed,user as keyof typeof users,'voice-assist');assert.ok([403,409].includes(r.response.status),JSON.stringify(r.body));
   }
   const cancelled=await f.call(b,'a','voice-cancel');assert.equal(cancelled.body.cancelled,true);
@@ -215,4 +216,22 @@ test('voice stop prevents new authority and issued ticket redemption while exist
   const before={...f.calls};const r=await f.call(disabled,'a','voice-assist');assert.equal(r.response.status,200);assert.equal(r.body.shippingCopy,undefined);
   assert.equal(f.calls.posts,before.posts);assert.equal(f.calls.semantic,before.semantic+1);assert.equal(r.body.voiceCopyPreview.executionEnabled,false);
  }finally{delete process.env.WW_AI_VOICE_COPY_DISABLED;await f.close();}
+});
+
+test('voice cannot choose an unselected target or substitute a dropped digit, including four-to-three repeated digits',async t=>{
+ const health=await handleAi(new Request('http://localhost:3000/api/wild-wolf-ai?op=health'));
+ if(!(await health.json()).voiceExistingCopyEnabled){t.skip('Staged execution disabled; run before enable release');return;}
+ const f=await fixture();
+ try{
+  for(const shippingOrderId of [null,'1732904685127346082','1730000290468512734']){
+   const b=voiceBody(f,{shippingOrderId});await f.call(b,'a','voice-reserve');await uploadVoice(f,b);
+   f.setAsr(shippingOrderId==='1730000290468512734'?'Print the existing TikTok label copy for order 173000290468512734.':EN);
+   const r=await f.call(b,'a','voice-assist');assert.equal(r.response.status,200,JSON.stringify(r.body));
+   if(shippingOrderId===null){assert.equal(r.body.shippingCopy,undefined);assert.equal(r.body.voiceCopyPreview.executionEnabled,false);assert.match(r.body.reply,/Enter the exact TikTok order/);}
+   else assert.equal(r.body.shippingCopy.status,'reference_required');
+   assert.equal(f.calls.posts,0);assert.equal(f.calls.printers,0);assert.equal(f.calls.preflight,0);
+   // The independent captured target cannot be rewritten to match a transcript.
+   assert.equal((await f.call({...b,shippingOrderId:ORDER},'a','voice-assist')).response.status,409);
+  }
+ }finally{await f.close();}
 });
