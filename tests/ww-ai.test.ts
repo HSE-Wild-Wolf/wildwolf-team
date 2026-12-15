@@ -31,6 +31,7 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
   await db.exec('CREATE TABLE "User" (id text PRIMARY KEY,name text,role text,"preferredLang" text,"pinHash" text,active boolean); CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
   await db.exec(await readFile(new URL('../prisma/migrations/20261214000000_work_order_evidence/migration.sql',import.meta.url),'utf8'));
   await db.exec(await readFile(new URL('../prisma/migrations/20261214010000_ai_processing/migration.sql',import.meta.url),'utf8'));
+  await db.exec(await readFile(new URL('../prisma/migrations/20261215110000_live_voice_pilot/migration.sql',import.meta.url),'utf8'));
   await db.exec(await readFile(new URL('../prisma/migrations/20261214021000_sortout_context/migration.sql',import.meta.url),'utf8'));
   await db.query('INSERT INTO "User" VALUES ($1,$2,$3,$4,null,false)',['ww-ai-report-service','Report service','MANAGER','EN']);
   const hash=await bcrypt.hash('8765',4);

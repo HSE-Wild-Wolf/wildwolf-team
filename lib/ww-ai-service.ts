@@ -1,4 +1,6 @@
 import { randomBytes, timingSafeEqual, createHmac } from 'node:crypto';
+import { after } from 'next/server';
+import { liveHandlers } from './ww-ai-live-service';
 import { Pool, type PoolClient } from 'pg';
 import { ApiError, ensure, text, uuid, digest, MAX_BYTES, CHUNK_BYTES, validMedia, sortoutMeasurement, disposition, byteRange, easternDay } from './ww-ai-rules';
 import { workOrder, opsRead } from './ww-ai-source';
@@ -109,6 +111,8 @@ async function manifest(a:Actor,b:Record<string,unknown>) {
   ensure(!test || MANAGERS.includes(a.role),'test_permission','Only managers can mark test evidence / Solo gerencia puede marcar evidencia de prueba.',403);
   await transaction(async c=>{
     await c.query('SELECT pg_advisory_xact_lock(20261214)');
+    const liveReservation=(await c.query('SELECT actor_id,entity_type,entity_id,is_test FROM ww_ai_live_sessions WHERE evidence_id=$1',[b.id])).rows[0];
+    ensure(!liveReservation || liveReservation.actor_id===a.id&&liveReservation.entity_type===b.entityType&&liveReservation.entity_id===b.entityId&&liveReservation.is_test===test,'live_evidence','This recording belongs to another conversation context',409);
     const existing=await c.query('SELECT id FROM ww_ai_evidence WHERE id=$1',[b.id]);
     if(!existing.rows.length){
       const usage=await c.query('SELECT ((SELECT coalesce(sum(byte_length),0) FROM ww_ai_evidence)+(SELECT coalesce(sum(octet_length(data)),0) FROM ww_ai_frames))::text AS bytes');
@@ -446,11 +450,12 @@ async function exportInventoryCounts(a:Actor,url:URL){
   });
   return json({records,unprocessed:result.rows.slice(0,500).filter(e=>e.processing_status!=='complete'||!Array.isArray(e.analysis?.inventoryCounts)||!e.analysis.inventoryCounts.length).map(e=>({evidenceId:e.id,sessionId:e.entity_id,processingStatus:e.processing_status})),truncated:result.rows.length>500,inventoryPosted:false});
 }
+const liveVoice=liveHandlers({pool,transaction,entity,audit,reserve:reserveModelJob,assist,schedule:after});
 export async function handleAi(req:Request) {
   try {
     checkOrigin(req);
     const url=new URL(req.url), op=url.searchParams.get('op') || 'session';
-    if(op==='health' && req.method==='GET')return json({release:'ww-ai-voice-4-inventory',inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
+    if(op==='health' && req.method==='GET')return json({release:'ww-ai-live-pilot-1',liveVoicePilot:{scope:'manager_read_only',maxConversationMs:120000,serverWatchdog:'best_effort'},inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
     if(op==='people' && req.method==='GET'){const people=await pool().query('SELECT id,name,"preferredLang" FROM "User" WHERE active ORDER BY name,id');return json({people:people.rows,signIn:'name-selection'});}
     if(op==='login' && req.method==='POST')return await login(req,await input(req));
     if(op==='inventory-count-redeem' && req.method==='GET')return await redeemCountTicket(req);
@@ -463,6 +468,7 @@ export async function handleAi(req:Request) {
     const a=await actor(req);
     const expectedActor=url.searchParams.get('actorId');
     ensure(!expectedActor || expectedActor===a.id,'actor_changed','The employee changed. Sign in again / Cambió la persona. Inicia sesión otra vez.',403);
+    if(op==='live-status' && req.method==='GET')return json(await liveVoice.status(a,url.searchParams.get('id')));
     if(op==='session' && req.method==='GET')return json({user:safeActor(a),aiConfigured:aiConfigured(),inventoryWrites:false});
     if(op==='logout' && req.method==='POST') {
       const token=(req.headers.get('cookie') || '').match(/ww_ai_session=([a-f0-9]+)/)?.[1];
@@ -482,6 +488,10 @@ export async function handleAi(req:Request) {
       ensure(b.actorId===undefined || b.actorId===a.id,'actor_changed','The employee changed. Sign in again / Cambió la persona. Inicia sesión otra vez.',403);
       if(op==='inventory-count-ticket')return await issueCountTicket(a,b);
       if(op==='inventory-count-push-ticket')return await issueCountPushTicket(a,b);
+      if(op==='live-create')return json(await liveVoice.create(a,b),201);
+      if(op==='live-events')return json(await liveVoice.events(a,b));
+      if(op==='live-delegate')return json(await liveVoice.delegate(a,b));
+      if(op==='live-close')return json(await liveVoice.close(a,b));
       if(op==='manifest')return await manifest(a,b);
       if(op==='chunk')return await chunk(a,b);
       if(op==='finalize')return await finalize(a,b);
