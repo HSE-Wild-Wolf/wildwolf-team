@@ -27,7 +27,7 @@ function preflight(){
     scope:{resend:'unverified',combinedOrders:'unverified',documentBarcode:'unverified'},
     readOnly:true,postagePurchased:false,printQueued:false,physicalPrintVerified:false};
 }
-async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean}={}){
+async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean;voiceReadOnlyTool?:boolean}={}){
   Object.assign(process.env,{NODE_ENV:'test',SESSION_SECRET:secret,OPENAI_API_KEY:'synthetic-never-live',WW_AI_OPS_READ_KEY:'synthetic-read-only',WW_AI_PROXY_SECRET:'synthetic-proxy-only'});
   const db=new PGlite(),events:string[]=[];
   await db.exec('CREATE TABLE "User"(id text PRIMARY KEY,name text,role text,"preferredLang" text,"pinHash" text,active boolean);CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
@@ -69,6 +69,7 @@ async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean}={}){
         return Response.json({status:'completed',output:[{type:'message',status:'completed',content:[{type:'output_text',text:JSON.stringify({decision:'execute',document,orderId:proposedOrder,tracking:null,authorizationText:message,reason:'explicit_copy'})}]}]});
       }
       calls.genericModel++;events.push('GENERIC_MODEL');
+      if(options.voiceReadOnlyTool)return Response.json({status:'completed',output:[{type:'function_call',status:'completed',name:'get_existing_label_preflight',call_id:'synthetic-history-tool',arguments:JSON.stringify({channel:'TikTok',orderId:ORDER,tracking:null,printerId:null})}]});
       return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:'Read-only response. No print was sent.'}]}]});
     }
     if(url.origin==='https://ww-pack-check.vercel.app'&&url.pathname==='/api/extrabox'){
@@ -233,5 +234,26 @@ test('voice cannot choose an unselected target or substitute a dropped digit, in
    // The independent captured target cannot be rewritten to match a transcript.
    assert.equal((await f.call({...b,shippingOrderId:ORDER},'a','voice-assist')).response.status,409);
   }
+ }finally{await f.close();}
+});
+
+test('unclear bound voice wording is clarified without a historical lookup, grant or generic answer',async()=>{
+ const f=await fixture();
+ try{
+  const b=voiceBody(f,{isTest:true});await f.call(b,'a','voice-reserve');await uploadVoice(f,b);
+  f.setAsr('Imprame la tiqueta de TikTok del pedido '+ORDER+'.');
+  const r=await f.call(b,'a','voice-assist');assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.voiceCopyPreview.plan.decision,'clarify');
+  assert.equal(f.calls.semantic,1);assert.equal(f.calls.genericModel,0);assert.equal(f.calls.preflight,0);assert.equal(f.calls.posts,0);
+ }finally{await f.close();}
+});
+test('voice read-only tools cannot borrow an old order reference and return a useful clarification without dispatch',async()=>{
+ const f=await fixture({voiceReadOnlyTool:true});
+ try{
+  await f.db.query("INSERT INTO ww_ai_chat_requests(id,actor_id,entity_type,entity_id,message,reply,state,is_test) VALUES($1,$2,'general','warehouse',$3,'Old answer','complete',true)",[randomUUID(),users.a.id,'Look up TikTok order '+ORDER+'.']);
+  const b=voiceBody(f,{isTest:true,shippingOrderId:null});await f.call(b,'a','voice-reserve');await uploadVoice(f,b);
+  f.setAsr('What is the current status?');
+  const r=await f.call(b,'a','voice-assist');assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.shippingCopy.status,'reference_required');assert.match(r.body.reply,/could not clearly identify/);
+  assert.equal(f.calls.genericModel,1);assert.equal(f.calls.preflight,0);assert.equal(f.calls.posts,0);assert.equal(f.calls.semantic,0);
+  const before={...f.calls};assert.equal((await f.call(b,'a','voice-status')).body.status,'complete');assert.deepEqual(f.calls,before);
  }finally{await f.close();}
 });

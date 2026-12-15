@@ -13,3 +13,5 @@ The existing current-message semantic classifier, exact TikTok order/parcel/prin
 Automatic spoken replies use the browser's existing speech playback, with Listen retained for playback restrictions. Synthetic HTTP audio, isolated queue and browser lifecycle proofs do not establish actual iPhone/Safari, warehouse noise, native Spanish microphone quality, physical printer routing, paper or barcode acceptance.
 
 Rollback through the normal Git branches. Preserve originals, audits, chat requests and fulfillment records; do not delete source evidence or queue records. Private Jibble authorization is separate and is never supplied to general voice/chat context.
+
+An independently bound voice request receives semantic review even when ASR misspells a shipping term. Execution still requires the exact original lexical and target checks. Read-only voice tool references are grounded only in current speech; a rejected historical-reference lookup returns a clarification without a print or a replacement request.

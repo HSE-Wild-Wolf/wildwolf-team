@@ -65,7 +65,7 @@ const instructions='Classify ONLY the current raw employee message supplied as c
 // verify actor/session, resolve current source/printer facts, persist the exact
 // authorization and dispatch at most once through the authenticated copy bridge.
 export async function classifyCurrentCopyRequest(message:string,language:string,deadline:number,options:{spokenDigits?:boolean}={}):Promise<CopyIntent>{
-  if(!copyIntentCandidate(message))return noAction();
+  if(!copyIntentCandidate(message)&&!options.spokenDigits)return noAction();
   const excluded=exclusion(message);if(excluded)return excluded;
   const spoken=options.spokenDigits?spokenOrderReferences(message):{references:[],ambiguous:false};
   if(spoken.ambiguous)return clarify();

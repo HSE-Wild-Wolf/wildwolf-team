@@ -44,6 +44,7 @@ async function fixture(options:{failGeneric?:boolean;failChatInsert?:boolean;tra
    const b=JSON.parse(String(init?.body));
    if(b.text?.format?.name==='wild_wolf_current_copy_intent'){
     calls.semantic++;const message=JSON.parse(b.input[0].content[0].text).currentMessage;
+    if(!/print|label|slip/i.test(message))return Response.json(responseMessage(JSON.stringify({decision:'none',document:null,orderId:null,tracking:null,authorizationText:null,reason:'not_action'})));
     return Response.json(responseMessage(JSON.stringify({decision:'execute',document:'label',orderId:ORDER,tracking:null,authorizationText:message,reason:'explicit_copy'})));
    }
    calls.generic++;if(options.failGeneric)return Response.json({error:'synthetic provider unavailable'},{status:503});
@@ -90,7 +91,7 @@ test('duplicate voice-assist after model failure is status-only and cannot class
   const first=await f.call(b,'voice-assist');assert.equal(first.response.status,503);assert.equal(f.calls.asr,1);assert.equal(f.calls.generic,1);
   const before={...f.calls};
   const retry=await f.call(b,'voice-assist');assert.equal(retry.response.status,200);assert.equal(retry.body.status,'failed');assert.equal(retry.body.transcript,failedMessage);
-  assert.deepEqual(f.calls,before);assert.equal(f.calls.semantic,0);assert.equal(f.calls.posts,0);
+  assert.deepEqual(f.calls,before);assert.equal(f.calls.semantic,1);assert.equal(f.calls.posts,0);
   assert.equal((await f.audit(b.id,'voice_request_assist_started')).length,1);
   assert.equal((await f.db.query('SELECT * FROM ww_ai_shipping_copy_authorizations WHERE request_id=$1',[b.id])).rows.length,0);
  }finally{await f.close();}

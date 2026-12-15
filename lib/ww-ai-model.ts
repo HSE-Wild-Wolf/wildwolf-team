@@ -76,7 +76,7 @@ export async function analyzeEvidence(context:unknown,original:string,images:str
   }
   return {analysis:parsed.data,usage:result.usage};
 }
-export async function assistEmployee(context:unknown,message:string,history:Array<{message:string;reply:string}>,language:string,deadline:number,tools?:{shippingPreflight:(args:ShippingPreflightArgs)=>Promise<unknown>}) {
+export async function assistEmployee(context:unknown,message:string,history:Array<{message:string;reply:string}>,language:string,deadline:number,tools?:{shippingPreflight:(args:ShippingPreflightArgs)=>Promise<unknown>;referenceText?:string}) {
   const input=[{role:'user',content:[{type:'input_text',text:JSON.stringify({verifiedOperationalContext:context})}]},
     ...history.slice(-8).flatMap(h=>[{role:'user',content:h.message},{role:'assistant',content:h.reply}]),{role:'user',content:message}];
   const base={
@@ -91,7 +91,7 @@ export async function assistEmployee(context:unknown,message:string,history:Arra
   const call=calls[0];
   ensure(call.status==='completed'&&call.name===shippingPreflightTool.name&&typeof call.call_id==='string'&&call.call_id.length>0&&call.call_id.length<=200&&typeof call.arguments==='string'&&call.arguments.length<=3000,'ai_tool_invalid','The lookup needs an exact supported reference. No print was sent.',503);
   let raw:unknown;try{raw=JSON.parse(call.arguments);}catch{throw new ApiError(503,'ai_tool_invalid','The lookup needs an exact supported reference. No print was sent.');}
-  const args=groundedShippingArgs(raw,[message,...history.map(h=>h.message)].join('\n'));
+  const args=groundedShippingArgs(raw,tools?.referenceText??[message,...history.map(h=>h.message)].join('\n'));
   const snapshot=await tools!.shippingPreflight(args);
   // Stateless Responses replay preserves all output items, including encrypted
   // reasoning and assistant phases; these items stay in memory, never in audit.

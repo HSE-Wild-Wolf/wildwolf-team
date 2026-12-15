@@ -451,8 +451,12 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
     }
     await entity(type,id);
     job=await reserveModelJob(a,'assist',String(b.id));
-    if(voice&&(!enabled||!dispatchEnabled||!claimed.dispatchAuthority)&&copyIntentCandidate(message))return await finishVoicePreview(await classifyCurrentCopyRequest(message,language,deadline,{spokenDigits:true}));
-    if(enabled&&dispatchEnabled&&claimed.dispatchAuthority&&copyIntentCandidate(message)){
+    const copyCandidate=copyIntentCandidate(message)||voice&&!!caller.voiceSource?.targetOrderId;
+    if(voice&&(!enabled||!dispatchEnabled||!claimed.dispatchAuthority)&&copyCandidate){
+      const plan=await classifyCurrentCopyRequest(message,language,deadline,{spokenDigits:true});
+      if(plan.decision!=='none')return await finishVoicePreview(plan);
+    }
+    if(enabled&&dispatchEnabled&&claimed.dispatchAuthority&&copyCandidate){
       const plan=await classifyCurrentCopyRequest(message,language,deadline,{spokenDigits:voice});
       if(plan.decision==='clarify')return await finishCopy({reply:copyReply('reference_required',null,null,language),shippingCopy:{version:1,status:'reference_required',requestId:b.id,postagePurchased:false,physicalPrintVerified:false}});
       if(plan.decision==='execute'){
@@ -467,7 +471,7 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
     const context={...baseContext,...(customerOrders?{customerOrders}:{})};
     const history=await pool().query("SELECT message,reply FROM ww_ai_chat_requests WHERE actor_id=$1 AND entity_type=$2 AND entity_id=$3 AND state='complete' AND is_test=$4 ORDER BY created_at DESC LIMIT 8",[a.id,type,id,isTest]);
     const shippingPreflights:unknown[]=[];
-    const result=await assistEmployee(context,message,history.rows.reverse(),language,deadline,{shippingPreflight:async args=>{
+    const result=await assistEmployee(context,message,history.rows.reverse(),language,deadline,{...(voice?{referenceText:message}:{}),shippingPreflight:async args=>{
       const active=await pool().query('SELECT id FROM "User" WHERE id=$1 AND active',[a.id]);
       ensure(active.rows.length,'actor_changed','Your profile changed. Sign in again / Tu perfil cambió. Inicia sesión otra vez.',403);
       const snapshot=await readShippingPreflight(args,deadline);
@@ -481,6 +485,7 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
     });
     return json({reply:result.reply,inventoryPosted:false,shippingPreflights});
   }catch(err){
+    if(voice&&err instanceof ApiError&&err.code==='ai_tool_reference')return await finishCopy({reply:language==='es'?'No pude identificar con claridad el pedido o documento de esta solicitud. Revisa el pedido escrito y vuelve a decir etiqueta o lista de empaque. No se envió ninguna impresión.':'I could not clearly identify the order or document in this request. Check the entered order and say label or packing slip again. No print was sent.',shippingCopy:{version:1,status:'reference_required',requestId:b.id,postagePurchased:false,physicalPrintVerified:false}});
     await pool().query("UPDATE ww_ai_chat_requests SET state='failed',updated_at=now() WHERE id=$1",[b.id]);
     if(job)await pool().query("UPDATE ww_ai_model_usage SET status='failed',completed_at=now() WHERE id=$1",[job]);
     throw err;
