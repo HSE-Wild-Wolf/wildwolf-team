@@ -12,6 +12,10 @@ const a={id:'a',name:'A',role:'ADMIN',preferredLang:'EN'},b={...a,id:'b'},employ
 async function fixture(){
   const db=new PGlite();let creations=0,recoveries=0,executions=0,failCreate=false,losePersistence=false,loseWatchPersistence=false,tail=Promise.resolve();
   await db.exec('CREATE TABLE "User"(id text PRIMARY KEY); INSERT INTO "User" VALUES(\'a\'),(\'b\'),(\'ww-ai-verification-manager\'); CREATE TABLE ww_ai_model_usage(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,status text,usage jsonb,completed_at timestamptz); CREATE TABLE ww_ai_evidence(id uuid PRIMARY KEY,uploader_id text,entity_type text,entity_id text,is_test boolean); CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
+  const evidenceSchema=await readFile(new URL('../prisma/migrations/20261214000000_work_order_evidence/migration.sql',import.meta.url),'utf8');
+  const auditSchema=evidenceSchema.match(/CREATE TABLE ww_ai_audit \([\s\S]*?\n\);/)?.[0];
+  assert.ok(auditSchema,'Actual audit migration schema required for purpose reservations');
+  await db.exec(auditSchema);
   await db.exec(await readFile(new URL('../prisma/migrations/20261215110000_live_voice_pilot/migration.sql',import.meta.url),'utf8'));
   const observers=new Map<string,any>(),scheduled:Array<()=>Promise<void>>=[],messages:any[]=[],requests=new Map<string,string>();
   const query=async(sql:string,args:unknown[]=[])=>{if(loseWatchPersistence&&/SET state=CASE WHEN finalization/.test(sql)||losePersistence&&(/SET provider_session_id/.test(sql)||/SET state=\$2/.test(sql)))throw new Error('synthetic database outage');return db.query(sql,args);};
@@ -55,6 +59,22 @@ test('evidence reservations reject another actor/context and verification accoun
     const v={...a,id:'ww-ai-verification-manager'},s=await f.live.create(v,{...f.body(),isTest:false});const row=(await f.db.query<any>('SELECT is_test FROM ww_ai_live_sessions WHERE id=$1',[s.id])).rows[0];assert.equal(row.is_test,true);
   }finally{await f.cleanup();}
 });
+
+test('fresh voice request or evidence reservation rejects Live before model/provider creation',async()=>{
+  for(const kind of ['request','evidence']){
+    const f=await fixture();
+    try{
+      const request=f.body();
+      await f.db.query('INSERT INTO ww_ai_audit(actor_id,action,entity_id,details) VALUES($1,$2,$3,$4::jsonb)',
+        [a.id,'voice_request_reserved',kind==='request'?request.id:randomUUID(),JSON.stringify({evidenceId:kind==='evidence'?request.evidenceId:randomUUID()})]);
+      await assert.rejects(f.live.create(a,request),(error:any)=>error.code==='live_evidence');
+      assert.deepEqual(f.counts(),{creations:0,recoveries:0,executions:0});
+      assert.equal((await f.db.query('SELECT * FROM ww_ai_model_usage')).rows.length,0);
+      assert.equal((await f.db.query('SELECT * FROM ww_ai_live_sessions')).rows.length,0);
+    }finally{await f.cleanup();}
+  }
+});
+
 test('sideband loss and stale close use known-session recovery; final usage is not summed',async()=>{
   const f=await fixture();try{const s=await f.live.create(a,f.body()),observer=f.observers.get(s.providerSessionId);await observer.ended(false,'sideband_lost');assert.equal(f.counts().recoveries,1);assert.equal((await f.live.status(a,s.id)).finalization,'confirmed');
     await observer.event({type:'session.closed',event_id:'repeat-usage',reason:'close_requested',usage:{seconds:4}});assert.deepEqual((await f.live.status(a,s.id)).usage,{seconds:4});
@@ -95,4 +115,3 @@ test('actual sideband socket watchdog closes and observes final usage without an
     await control.done;assert.equal(commands.length,1);assert.equal(commands[0].type,'session.close');assert.equal(events.length,1);assert.equal(events[0].type,'session.closed');assert.deepEqual(endings,[[true,'close_requested']]);
   }finally{for(const socket of server.clients)socket.terminate();await new Promise<void>(resolve=>server.close(()=>resolve()));}
 });
-

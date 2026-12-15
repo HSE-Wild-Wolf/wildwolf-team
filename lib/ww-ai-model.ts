@@ -42,7 +42,7 @@ function output(result:{status?:string;output?:Array<{type:string;content?:Array
 export async function transcribe(bytes:Buffer,mime:string,name:string,deadline:number) {
   const form=new FormData();form.append('model',process.env.WW_AI_TRANSCRIBE_MODEL || 'gpt-transcribe');
   form.append('file',new Blob([new Uint8Array(bytes)],{type:mime}),name);
-  form.append('prompt','Wild Wolf warehouse. Preserve the original English, Spanish, or mixed-language speech. Product vocabulary: Bully Sticks, Barkhan, CollaBully, CollySticks, trachea, cheek rolls, palitos, bolsas, kilos, tara, peso bruto, material separado. Do not translate the original transcript.');
+  form.append('prompt','Wild Wolf warehouse. Preserve the original English, Spanish, or mixed-language speech. Product vocabulary: Bully Sticks, Barkhan, CollaBully, CollySticks, trachea, cheek rolls, palitos, bolsas, kilos, tara, peso bruto, material separado. Preserve order-reference digits in their spoken order, including every repeated zero; never fill in or correct missing digits. Do not translate the original transcript.');
   const result=await request('audio/transcriptions',form,deadline,true);
   ensure(typeof result.text==='string' && result.text.trim() && result.text.length<=50000,'no_speech','No clear speech was detected. The original recording is saved / No se detectó voz clara. La grabación original está guardada.',422);
   return result.text as string;

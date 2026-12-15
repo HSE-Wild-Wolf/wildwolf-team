@@ -11,6 +11,7 @@ import {shippingCopyAuthorizations} from './ww-ai-shipping-copy-service';
 import {copyActions,copyRoute,copyReply,readCopyPrinters} from './ww-ai-copy-action';
 import {copyIntentCandidate,classifyCurrentCopyRequest} from './ww-ai-copy-intent';
 import {attendanceReadiness} from './ww-ai-attendance-readiness';
+import {voiceRequests,type VoiceRequestBinding} from './ww-ai-voice-request';
 import { aiConfigured, analyzeEvidence, transcribe, assistEmployee } from './ww-ai-model';
 import { isInventorySession, countCandidate, proposedStatus, observedTime } from './ww-ai-counts';
 
@@ -302,6 +303,12 @@ async function processEvidence(a:Actor,b:Record<string,unknown>) {
   const e=await evidenceRecord(b.id);
   ensure(e.upload_status==='uploaded','not_uploaded','Wait for upload completion / Espera a que termine la carga.',409);
   ensure(e.uploader_id===a.id || MANAGERS.includes(a.role),'processor','Only the uploader or a manager may retry processing / Solo quien cargó la evidencia o gerencia puede reintentar.',403);
+  const voiceReservation=(await pool().query("SELECT entity_id FROM ww_ai_audit WHERE action='voice_request_reserved' AND details->>'evidenceId'=$1 ORDER BY id ASC LIMIT 1",[e.id])).rows[0];
+  if(voiceReservation){
+    const canonical=(await pool().query("SELECT details FROM ww_ai_audit WHERE action='voice_request_transcribed' AND entity_id=$1 ORDER BY id ASC LIMIT 1",[voiceReservation.entity_id])).rows[0]?.details;
+    ensure(canonical&&canonical.sourceHash===e.sha256&&digest(canonical.message)===canonical.transcriptHash,'voice_request_pending','Original recording saved. Its spoken request is pending or cancelled; archive processing cannot execute or restart it.',409);
+    return json({id:e.id,analysis:null,transcript:canonical.message,complete:true,inventoryPosted:false});
+  }
   let liveArchive=await liveEvidenceArchive((sql,args)=>pool().query(sql,args),e);
   const refreshLiveArchive=!!liveArchive && e.analysis?.liveConversation?.fingerprint!==liveArchive.fingerprint;
   if(e.processing_status==='complete' && !e.processing_error && !refreshLiveArchive)return json({id:e.id,analysis:e.analysis,transcript:e.transcript,complete:true});
@@ -369,25 +376,34 @@ async function previewCopyIntent(a:Actor,b:Record<string,unknown>){
     return json({plan,executionEnabled:false,printQueued:false,postagePurchased:false,physicalPrintVerified:false});
   }catch(e){await pool().query("UPDATE ww_ai_model_usage SET status='failed',completed_at=now() WHERE id=$1",[job]);throw e;}
 }
-type CopyCaller={allowShippingCopy:boolean;sessionHash:string};
+const VOICE_COPY_EXECUTION_ENABLED=false;
+const voiceCopyDispatchEnabled=()=>VOICE_COPY_EXECUTION_ENABLED&&typedCopyDispatchEnabled()&&process.env.WW_AI_VOICE_COPY_DISABLED!=='1';
+type VoiceSource={evidenceId:string;sourceHash:string;transcriptHash:string};
+type CopyCaller={allowShippingCopy:boolean;sessionHash:string;voiceSource?:VoiceSource;dispatchAuthority?:boolean;deadline?:number};
 async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowShippingCopy:false,sessionHash:''}) {
   ensure(uuid(b.id),'request_id','Invalid question ID');
   const type=text(b.entityType,20),id=text(b.entityId,100),message=text(b.message,12000).trim();
   ensure(message,'empty','Ask a question / Haz una pregunta.');
   const isTest=b.isTest===true || /^ww-ai-verification-/i.test(a.id);
   ensure(!isTest || MANAGERS.includes(a.role),'test_permission','Manager access required for test questions',403);
-  const enabled=caller.allowShippingCopy&&!isTest,dispatchEnabled=typedCopyDispatchEnabled(),route=enabled?copyRoute(b.shippingRoute):null;
-  const scope={mode:enabled?'copy_capable':'read_only',shippingRoute:route,sessionHash:enabled?caller.sessionHash:null};
+  const voice=!!caller.voiceSource;
+  const enabled=caller.allowShippingCopy&&!isTest,dispatchEnabled=voice?voiceCopyDispatchEnabled():typedCopyDispatchEnabled(),route=enabled?copyRoute(b.shippingRoute):null;
+  const scope={mode:voice?(enabled?'voice_copy_capable':'voice_read_only'):(enabled?'copy_capable':'read_only'),shippingRoute:route,sessionHash:voice||enabled?caller.sessionHash:null,...(voice?{voiceSource:caller.voiceSource}:{})};
   ensure(type==='general'||type==='work_order','entity','Invalid context / Contexto inválido.');
   const claimed=await transaction(async c=>{
+    await c.query('SELECT pg_advisory_xact_lock(20261214)');
+    if(!caller.voiceSource){
+      const reserved=await c.query("SELECT id FROM ww_ai_audit WHERE action='voice_request_reserved' AND entity_id=$1 LIMIT 1",[b.id]);
+      ensure(!reserved.rows.length,'voice_source','This question ID belongs to its original spoken request.',409);
+    }
     const inserted=await c.query('INSERT INTO ww_ai_chat_requests(id,actor_id,entity_type,entity_id,message,is_test) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO NOTHING RETURNING id',[b.id,a.id,type,id,message,isTest]);
     const prior=(await c.query('SELECT * FROM ww_ai_chat_requests WHERE id=$1 FOR UPDATE',[b.id])).rows[0];
     ensure(prior&&prior.actor_id===a.id&&prior.entity_type===type&&prior.entity_id===id&&prior.message===message&&prior.is_test===isTest,'conflict','Question ID already used',409);
-    let dispatchAuthority=enabled&&dispatchEnabled;
+    let dispatchAuthority=enabled&&dispatchEnabled&&caller.dispatchAuthority!==false;
     if(inserted.rows.length)await audit(c,a,'assist_caller_bound',String(b.id),{...scope,dispatchAuthority});
     else{
       const saved=(await c.query("SELECT details FROM ww_ai_audit WHERE action='assist_caller_bound' AND actor_id=$1 AND entity_id=$2 ORDER BY created_at ASC LIMIT 1",[a.id,b.id])).rows[0]?.details||{mode:'read_only',shippingRoute:null};
-      ensure(saved.mode===scope.mode&&(saved.sessionHash??null)===scope.sessionHash&&JSON.stringify(copyRoute(saved.shippingRoute))===JSON.stringify(route),'caller_conflict','This request belongs to its original read-only or print destination context. Start a new message / Inicia un mensaje nuevo.',409);
+      ensure(saved.mode===scope.mode&&(saved.sessionHash??null)===scope.sessionHash&&JSON.stringify(saved.voiceSource?{evidenceId:saved.voiceSource.evidenceId,sourceHash:saved.voiceSource.sourceHash,transcriptHash:saved.voiceSource.transcriptHash}:null)===JSON.stringify(caller.voiceSource??null)&&JSON.stringify(copyRoute(saved.shippingRoute))===JSON.stringify(route),'caller_conflict','This request belongs to its original read-only or print destination context. Start a new message / Inicia un mensaje nuevo.',409);
       dispatchAuthority=saved.dispatchAuthority===true;
       if(prior.state==='complete')return {reply:prior.reply,dispatchAuthority};
       ensure(prior.state==='failed'||new Date(prior.updated_at).getTime()<Date.now()-120000,'processing','Your question is already processing / Tu pregunta ya se está procesando.',409);
@@ -395,7 +411,7 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
     }
     return {reply:null,dispatchAuthority};
   });
-  const deadline=Date.now()+45000,language=b.language==='es'?'es':'en';
+  const deadline=Math.min(Date.now()+45000,caller.deadline??Infinity),language=b.language==='es'?'es':'en';
   let job:string | number | undefined;
   const actions=copyActions({database:{query:(sql,args)=>pool().query(sql,args)},transaction:run=>transaction(c=>run({query:(sql,args)=>c.query(sql,args)})),secret:()=>process.env.SESSION_SECRET});
   async function finishCopy(result:{reply:string;shippingCopy:unknown}){
@@ -452,6 +468,85 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
     throw err;
   }
 }
+
+function aiSessionHash(req:Request){
+  const token=(req.headers.get('cookie')||'').match(/(?:^|;\s*)ww_ai_session=([a-f0-9]{64})(?:;|$)/)?.[1]||'';
+  return digest(token);
+}
+function recordedVoice(a:Actor){
+  return voiceRequests({
+    database:{query:(sql,args)=>pool().query(sql,args)},
+    transaction:run=>transaction(c=>run({query:(sql,args)=>c.query(sql,args)})),
+    transcribe:async(bytes,mime,name,deadline)=>{
+      const job=await reserveModelJob(a,'evidence',name);
+      try{
+        const original=await transcribe(bytes,mime,name,deadline);
+        await pool().query("UPDATE ww_ai_model_usage SET status='complete',completed_at=now() WHERE id=$1",[job]);
+        return original;
+      }catch(e){await pool().query("UPDATE ww_ai_model_usage SET status='failed',completed_at=now() WHERE id=$1",[job]);throw e;}
+    }
+  });
+}
+function sameVoiceInput(b:Record<string,unknown>,saved:VoiceRequestBinding){
+  ensure(b.evidenceId===saved.evidenceId&&b.entityType===saved.entityType&&b.entityId===saved.entityId&&b.isTest===saved.isTest&&JSON.stringify(copyRoute(b.shippingRoute))===JSON.stringify(copyRoute(saved.route)),
+    'voice_context','This request belongs to its original recording and destination / Esta solicitud pertenece a su grabación y destino originales.',409);
+}
+async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:string){
+  const identity={requestId:String(b.id),actorId:a.id,sessionHash:aiSessionHash(req)},requests=recordedVoice(a);
+  if(op==='voice-reserve'){
+    const isTest=b.isTest===true||/^ww-ai-verification-/i.test(a.id);
+    ensure(!isTest||MANAGERS.includes(a.role),'test_permission','Manager access required for test recordings.',403);
+    const type=text(b.entityType,20),id=text(b.entityId,100);
+    ensure(type==='general'||type==='work_order','entity','Invalid voice context.',400);
+    ensure(!isInventorySession(type,id),'voice_context','Use the inventory recording workflow for counts.',400);
+    await entity(type,id);
+    ensure(aiConfigured(),'ai_not_configured','Voice processing is unavailable; use a saved note.',503);
+    const saved=await requests.reserve({...identity,evidenceId:String(b.evidenceId),entityType:type,entityId:id,route:copyRoute(b.shippingRoute),isTest,dispatchAuthority:!isTest&&voiceCopyDispatchEnabled()});
+    return json({id:saved.requestId,evidenceId:saved.evidenceId,expiresAt:saved.expiresAt,executionEnabled:saved.dispatchAuthority},201);
+  }
+  const before=await requests.read(identity);
+  sameVoiceInput(b,before.binding);
+  if(op==='voice-cancel'){
+    const result=await requests.abort(identity);
+    return json({id:b.id,evidenceId:result.binding.evidenceId,status:result.state,cancelled:result.cancelled});
+  }
+  async function voiceStatus(){
+    const before=await requests.read(identity);
+    const language=b.language==='es'?'es':'en';
+    const actions=copyActions({database:{query:(sql,args)=>pool().query(sql,args)},transaction:run=>transaction(c=>run({query:(sql,args)=>c.query(sql,args)})),secret:()=>process.env.SESSION_SECRET});
+    const recovered=await actions.recover(identity.requestId,a.id,identity.sessionHash,language,Date.now()+25000);
+    if(recovered)return json({id:b.id,evidenceId:before.binding.evidenceId,...(before.message?{transcript:before.message}:{}),status:'complete',...recovered});
+    const chat=(await pool().query("SELECT reply,state FROM ww_ai_chat_requests WHERE id=$1 AND actor_id=$2 AND entity_type=$3 AND entity_id=$4",[b.id,a.id,before.binding.entityType,before.binding.entityId])).rows[0];
+    const saved=chat?.state==='complete'?(await pool().query("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND actor_id=$1 AND entity_id=$2 ORDER BY created_at DESC LIMIT 1",[a.id,b.id])).rows[0]?.details:null;
+    const state=chat?.state==='complete'?'complete':chat?.state==='failed'||before.state==='failed'||!chat&&Date.now()>=Date.parse(before.binding.expiresAt)?'failed':before.state==='cancelled'?'cancelled':'pending';
+    return json({id:b.id,evidenceId:before.binding.evidenceId,...(before.message?{transcript:before.message}:{}),status:state,...(chat?.state==='complete'?{reply:chat.reply,shippingPreflights:saved?.shippingPreflights||[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{})}:{})});
+  }
+  if(op==='voice-status')return await voiceStatus();
+  if(op==='voice-copy-preview'){
+    ensure(MANAGERS.includes(a.role)&&before.binding.isTest&&before.state==='complete'&&before.message,'voice_preview','A completed manager test recording is required.',403);
+    return await previewCopyIntent(a,{...b,message:before.message,isTest:true});
+  }
+  const priorSubmission=await pool().query("SELECT id FROM ww_ai_audit WHERE action='voice_request_assist_started' AND actor_id=$1 AND entity_id=$2 LIMIT 1",[a.id,b.id]);
+  if(priorSubmission.rows.length)return await voiceStatus();
+  const deadline=Math.min(Date.now()+48000,Date.parse(before.binding.expiresAt));
+  const original=await requests.finish(identity,deadline);
+  const saved=original.binding;
+  const claimed=await transaction(async c=>{
+    await c.query('SELECT pg_advisory_xact_lock(20261214)');
+    await c.query('SELECT pg_advisory_xact_lock(hashtext($1))',['voice-assist:'+saved.requestId]);
+    const prior=await c.query("SELECT id FROM ww_ai_audit WHERE action='voice_request_assist_started' AND actor_id=$1 AND entity_id=$2 LIMIT 1",[a.id,saved.requestId]);
+    if(prior.rows.length)return false;
+    ensure(Date.now()<Date.parse(saved.expiresAt)&&deadline-Date.now()>1500,'voice_request_expired','The spoken request expired. Its original recording is retained.',409);
+    await audit(c,a,'voice_request_assist_started',saved.requestId,{evidenceId:saved.evidenceId,sourceHash:original.sourceHash,transcriptHash:original.transcriptHash,expiresAt:saved.expiresAt});
+    return true;
+  });
+  if(!claimed)return await voiceStatus();
+  const response=await assist(a,{id:saved.requestId,entityType:saved.entityType,entityId:saved.entityId,message:original.message,isTest:saved.isTest,shippingRoute:saved.route,language:b.language},{
+    allowShippingCopy:true,sessionHash:identity.sessionHash,voiceSource:{evidenceId:saved.evidenceId,sourceHash:original.sourceHash!,transcriptHash:original.transcriptHash!},dispatchAuthority:saved.dispatchAuthority,deadline
+  });
+  return json({...await response.json(),id:saved.requestId,evidenceId:saved.evidenceId,transcript:original.message,status:'complete'},response.status);
+}
+
 function countRows(e:Record<string,any>){
   const candidates=Array.isArray(e.analysis?.inventoryCounts)?e.analysis.inventoryCounts:[];
   return candidates.flatMap((entry:unknown,index:number)=>{
@@ -538,7 +633,7 @@ export async function handleAi(req:Request) {
   try {
     checkOrigin(req);
     const url=new URL(req.url), op=url.searchParams.get('op') || 'session';
-    if(op==='health' && req.method==='GET')return json({release:'ww-ai-live-pilot-1',liveVoicePilot:{scope:'manager_read_only',maxConversationMs:120000,serverWatchdog:'best_effort'},typedExistingCopyEnabled:typedCopyDispatchEnabled(),shippingCopyPreview:true,inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
+    if(op==='health' && req.method==='GET')return json({release:'ww-ai-live-pilot-1',liveVoicePilot:{scope:'manager_read_only',maxConversationMs:120000,serverWatchdog:'best_effort'},typedExistingCopyEnabled:typedCopyDispatchEnabled(),recordedVoiceRequests:true,voiceExistingCopyEnabled:voiceCopyDispatchEnabled(),voiceCopyPreview:true,shippingCopyPreview:true,inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
     if(op==='people' && req.method==='GET'){const people=await pool().query('SELECT id,name,"preferredLang" FROM "User" WHERE active ORDER BY name,id');return json({people:people.rows,signIn:'name-selection'});}
     if(op==='login' && req.method==='POST')return await login(req,await input(req));
     if(op==='shipping-copy-redeem' && req.method==='GET'){
@@ -546,7 +641,15 @@ export async function handleAi(req:Request) {
       ensure(ticket,'shipping_copy_denied','Copy authorization required.',401);
       const copies=shippingCopyAuthorizations({database:{query:(sql,args)=>pool().query(sql,args)},transaction:run=>transaction(c=>run({query:(sql,args)=>c.query(sql,args)})),secret:()=>process.env.SESSION_SECRET});
       const authorization=await copies.redeem(ticket);
-      return json({...authorization,dispatchAllowed:authorization.dispatchAllowed&&typedCopyDispatchEnabled()});
+      const source=(await pool().query("SELECT details FROM ww_ai_audit WHERE action='assist_caller_bound' AND actor_id=$1 AND entity_id=$2 ORDER BY created_at ASC LIMIT 1",[authorization.binding.actorId,authorization.binding.requestId])).rows[0]?.details;
+      const voice=source?.mode==='voice_copy_capable';
+      let voiceAllowed=!voice;
+      if(voice){
+        const records=(await pool().query("SELECT action,details FROM ww_ai_audit WHERE actor_id=$1 AND entity_id=$2 AND action IN ('voice_request_reserved','voice_request_transcribed','voice_request_assist_started') ORDER BY id ASC",[authorization.binding.actorId,authorization.binding.requestId])).rows;
+        const reserved=records.find(r=>r.action==='voice_request_reserved')?.details,canonical=records.find(r=>r.action==='voice_request_transcribed')?.details,started=records.find(r=>r.action==='voice_request_assist_started')?.details;
+        voiceAllowed=voiceCopyDispatchEnabled()&&reserved?.dispatchAuthority===true&&reserved?.sessionHash===source.sessionHash&&reserved?.evidenceId===source.voiceSource?.evidenceId&&canonical?.sourceHash===source.voiceSource?.sourceHash&&canonical?.transcriptHash===source.voiceSource?.transcriptHash&&started?.sourceHash===canonical?.sourceHash&&started?.transcriptHash===canonical?.transcriptHash&&Date.now()<Date.parse(reserved?.expiresAt);
+      }
+      return json({...authorization,dispatchAllowed:authorization.dispatchAllowed&&typedCopyDispatchEnabled()&&voiceAllowed});
     }
     if(op==='inventory-count-redeem' && req.method==='GET')return await redeemCountTicket(req);
     if(op==='inventory-count-push-redeem' && req.method==='GET')return await redeemCountPushTicket(req);
@@ -582,6 +685,7 @@ export async function handleAi(req:Request) {
     if(req.method==='POST') {
       const b=await input(req);
       ensure(b.actorId===undefined || b.actorId===a.id,'actor_changed','The employee changed. Sign in again / Cambió la persona. Inicia sesión otra vez.',403);
+      if(['voice-reserve','voice-assist','voice-cancel','voice-status','voice-copy-preview'].includes(op))return await voiceRequest(a,b,req,op);
       if(op==='shipping-copy-preview')return await previewCopyIntent(a,b);
       if(op==='inventory-count-ticket')return await issueCountTicket(a,b);
       if(op==='inventory-count-push-ticket')return await issueCountPushTicket(a,b);

@@ -1,0 +1,218 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFile} from 'node:fs/promises';
+import {randomUUID} from 'node:crypto';
+import {PGlite} from '@electric-sql/pglite';
+import type {Pool} from 'pg';
+import {handleAi,installAiTestPool} from '../lib/ww-ai-service';
+import {digest} from '../lib/ww-ai-rules';
+import {verifyShippingCopyTicket,issueShippingCopyTicket} from '../lib/ww-ai-shipping-copy';
+
+const ORDER='1730000000000000001',TRACK='1Z1234567890123456',secret='synthetic-copy-assist-secret-only';
+const route={version:1,requestedPrinterId:11,printerId:22,station:'Synthetic Pack Station'};
+const EN='Print the existing TikTok label copy for '+ORDER+'.';
+const ES='Imprime una copia de la lista de empaque de TikTok del pedido '+ORDER+'.';
+const users={
+  a:{id:'employee-a',token:'a'.repeat(64)},b:{id:'employee-b',token:'b'.repeat(64)},
+  verification:{id:'ww-ai-verification-synthetic-copy',token:'c'.repeat(64)},
+  aOtherSession:{id:'employee-a',token:'d'.repeat(64)}
+};
+const queued=(id:string)=>({id,phase:'complete',ok:true,status:200,printStatus:'queued',jobId:876,physicalPrintVerified:false,postagePurchased:false});
+function preflight(){
+  return {version:1,status:'found',errorCode:null,channel:'TikTok',orderId:ORDER,checkedAt:new Date().toISOString(),
+    source:'synced_tiktok_order',liveMarketplaceCompleteness:'unknown',orderStatus:'AWAITING_SHIPMENT',orderStage:'open',
+    tracking:{state:'selected',selected:TRACK,candidates:[{tracking:TRACK,kind:'primary',provenance:['synced_order']}]},
+    document:{state:'primary_cache_candidate_unverified',kind:'primary'},
+    printer:{state:'ready',requestedId:11,id:22,name:'Synthetic Zebra',computer:route.station,driverState:'online',computerState:'connected',aliasResolved:true},
+    scope:{resend:'unverified',combinedOrders:'unverified',documentBarcode:'unverified'},
+    readOnly:true,postagePurchased:false,printQueued:false,physicalPrintVerified:false};
+}
+async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean}={}){
+  Object.assign(process.env,{NODE_ENV:'test',SESSION_SECRET:secret,OPENAI_API_KEY:'synthetic-never-live',WW_AI_OPS_READ_KEY:'synthetic-read-only',WW_AI_PROXY_SECRET:'synthetic-proxy-only'});
+  const db=new PGlite(),events:string[]=[];
+  await db.exec('CREATE TABLE "User"(id text PRIMARY KEY,name text,role text,"preferredLang" text,"pinHash" text,active boolean);CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
+  for(const name of ['20261214000000_work_order_evidence','20261214010000_ai_processing','20261215110000_live_voice_pilot','20261215130000_shipping_copy_authorization']){
+    await db.exec(await readFile(new URL('../prisma/migrations/'+name+'/migration.sql',import.meta.url),'utf8'));
+  }
+  for(const user of Object.values(users)){
+    await db.query('INSERT INTO "User" VALUES($1,$2,$3,$4,null,true) ON CONFLICT(id) DO NOTHING',[user.id,'Synthetic Profile','ADMIN','EN']);
+    await db.query("INSERT INTO ww_ai_sessions(token_hash,user_id,expires_at) VALUES($1,$2,now()+interval '1 day')",[digest(user.token),user.id]);
+  }
+  let inTransaction=false,failFinal=options.failFinalReply===true,failOps=false;
+  const query=async(sql:string,args:unknown[]=[])=>{
+    if(sql==='BEGIN')inTransaction=true;
+    if(failFinal&&sql.startsWith('UPDATE ww_ai_chat_requests SET reply=')&&calls.posts>0){failFinal=false;throw Error('Synthetic final reply write failure');}
+    const result=await db.query<Record<string,any>>(sql,args);
+    if(sql==='COMMIT'||sql==='ROLLBACK')inTransaction=false;
+    events.push(sql);
+    return {rows:result.rows,rowCount:result.affectedRows||result.rows.length};
+  };
+  installAiTestPool({query,connect:async()=>({query,release(){}})} as unknown as Pool);
+  let asrText=EN,asrCalls=0;
+  const originalFetch=globalThis.fetch,calls={semantic:0,genericModel:0,printers:0,preflight:0,posts:0,gets:0,ops:0,unmocked:0};
+  const claimsSeen:ReturnType<typeof verifyShippingCopyTicket>[]=[];
+  globalThis.fetch=async(input,init)=>{
+    const url=new URL(String(input));
+    if(url.origin==='https://api.openai.com'&&url.pathname==='/v1/audio/transcriptions'){
+      asrCalls++;assert.equal(init?.method,'POST');assert.ok(init.body instanceof FormData);
+      return Response.json({text:asrText});
+    }
+    if(url.origin==='https://api.openai.com'&&url.pathname==='/v1/responses'){
+      assert.equal(init?.method,'POST');const body=JSON.parse(String(init.body));
+      if(body.text?.format?.name==='wild_wolf_current_copy_intent'){
+        calls.semantic++;events.push('SEMANTIC');
+        assert.equal(body.store,false);assert.equal(body.tools,undefined);
+        const supplied=JSON.parse(body.input[0].content[0].text),message=supplied.currentMessage;
+        assert.deepEqual(Object.keys(supplied),['currentMessage']);
+        const document=/lista de empaque|packing slip/i.test(message)?'slip':'label';
+        return Response.json({status:'completed',output:[{type:'message',status:'completed',content:[{type:'output_text',text:JSON.stringify({decision:'execute',document,orderId:ORDER,tracking:null,authorizationText:message,reason:'explicit_copy'})}]}]});
+      }
+      calls.genericModel++;events.push('GENERIC_MODEL');
+      return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:'Read-only response. No print was sent.'}]}]});
+    }
+    if(url.origin==='https://ww-pack-check.vercel.app'&&url.pathname==='/api/extrabox'){
+      calls.printers++;events.push('PRINTERS');assert.equal(init?.method,'GET');assert.equal(init?.cache,'no-store');
+      return Response.json({bridge:true,allPrinters:[{id:22,name:'Synthetic Zebra',computer:route.station,state:'online',computerState:'connected',formerIds:[11]}]});
+    }
+    if(url.origin==='https://ww-pack-check.vercel.app'&&url.pathname==='/api/shipping-preflight'){
+      calls.preflight++;events.push('PREFLIGHT');assert.equal(init?.method,'GET');
+      assert.deepEqual(Object.fromEntries(url.searchParams),{channel:'TikTok',orderId:ORDER,printerId:'11'});
+      return Response.json(preflight());
+    }
+    if(url.origin==='https://ww-pack-check.vercel.app'&&url.pathname==='/api/assistant-copy'){
+      assert.equal(init?.body,undefined);assert.equal(init?.redirect,'error');assert.equal(init?.cache,'no-store');
+      const bearer=new Headers(init?.headers).get('authorization')||'';
+      assert.match(bearer,/^Bearer /);const claims=verifyShippingCopyTicket(bearer.slice(7),secret);claimsSeen.push(claims);
+      if(init?.method==='POST'){
+        calls.posts++;events.push('BRIDGE_POST');assert.equal(claims.mode,'execute');assert.equal(inTransaction,false);
+        const grant=(await db.query<Record<string,any>>('SELECT * FROM ww_ai_shipping_copy_authorizations WHERE request_id=$1',[claims.binding.requestId])).rows;
+        const attempts=(await db.query<Record<string,any>>("SELECT * FROM ww_ai_audit WHERE action='shipping_copy_dispatch_attempt' AND entity_id=$1",[claims.binding.requestId])).rows;
+        assert.equal(grant.length,1);assert.equal(attempts.length,1);assert.deepEqual(grant[0].binding,claims.binding);
+        assert.equal(grant[0].session_hash,digest(users.a.token));
+        assert.deepEqual(attempts[0].details.binding,claims.binding);assert.equal(attempts[0].details.source.readOnly,true);
+        assert.equal(events.at(-2),'COMMIT','grant and dispatch-attempt transactions must commit before POST');
+        if(options.lostAck)throw Error('Synthetic lost acknowledgement');
+      }else{calls.gets++;events.push('BRIDGE_GET');assert.equal(init?.method,'GET');assert.equal(claims.mode,'status');}
+      return Response.json(queued(claims.binding.requestId));
+    }
+    if(url.origin==='https://plapngxupmczstrqlhmg.supabase.co'){
+      calls.ops++;events.push('OPS');assert.equal(init?.method,'GET');
+      if(failOps)throw Error('Synthetic Ops outage');
+      const table=url.pathname.split('/').at(-1),id=url.searchParams.get('id')?.slice(3);
+      if(table==='work_orders'&&id)return Response.json([{id,wo_id:'SYNTHETIC-WO',type:'production',sku_id:'synthetic-sku',qty:1,qty_done:0,status:'active'}]);
+      if(table==='skus')return Response.json([{id:'synthetic-sku',name:'Synthetic Product',code:'SYNTHETIC',container:'Bag'}]);
+      return Response.json([]);
+    }
+    calls.unmocked++;throw Error('Unmocked network forbidden: '+url.origin+url.pathname);
+  };
+  const call=async(body:Record<string,unknown>,user:keyof typeof users='a',op='assist')=>{
+    const profile=users[user],requestBody={actorId:profile.id,...body};
+    const response=await handleAi(new Request('http://localhost:3000/api/wild-wolf-ai?op='+encodeURIComponent(op)+'&actorId='+encodeURIComponent(profile.id),{
+      method:'POST',headers:{origin:'http://localhost:3000',cookie:'ww_ai_session='+profile.token,'content-type':'application/json'},body:JSON.stringify(requestBody)}));
+    return {response,body:await response.json()};
+  };
+  const request=(changes:Record<string,unknown>={})=>({id:randomUUID(),entityType:'general',entityId:'warehouse',message:EN,language:'en',isTest:false,shippingRoute:{...route},...changes});
+  const count=async(table:string,id:string)=>(await db.query<{n:number}>('SELECT count(*)::int AS n FROM '+table+' WHERE '+(table==='ww_ai_audit'?'entity_id':'request_id')+'=$1',[id])).rows[0].n;
+  return {db,calls,events,claimsSeen,call,request,count,getAsrCalls:()=>asrCalls,setAsr:(v:string)=>{asrText=v;},setOpsOutage:()=>{failOps=true;},close:async()=>{globalThis.fetch=originalFetch;await db.close();assert.equal(calls.unmocked,0);}};
+}
+
+const wav=Buffer.concat([Buffer.from('RIFF'),Buffer.from([40,0,0,0]),Buffer.from('WAVEfmt '),Buffer.alloc(32)]);
+const voiceBody=(f:any,changes:Record<string,unknown>={})=>({...f.request(),evidenceId:randomUUID(),...changes});
+async function uploadVoice(f:any,b:Record<string,unknown>){
+ const r=await f.call({id:b.evidenceId,entityType:b.entityType,entityId:b.entityId,mediaType:'audio',mime:'audio/wav',bytes:wav.length,sha256:digest(wav),name:'synthetic-voice.wav',note:'',isTest:b.isTest},'a','manifest');
+ assert.equal(r.response.status,200,JSON.stringify(r.body));
+ assert.equal((await f.call({id:b.evidenceId,seq:0,data:wav.toString('base64')},'a','chunk')).response.status,200);
+ assert.equal((await f.call({id:b.evidenceId},'a','finalize')).response.status,200);
+}
+test('voice test transport retains final server ASR, ignores supplied text, and status/archive paths never execute',async()=>{
+ const f=await fixture();
+ try{
+  const b=voiceBody(f,{isTest:true,message:'Client must not choose this message'});
+  assert.equal((await f.call(b,'a','voice-reserve')).response.status,201);
+  await uploadVoice(f,b);f.setAsr(ES);
+  const r=await f.call({...b,transcript:EN,message:EN},'a','voice-assist');
+  assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.transcript,ES);
+  assert.equal(r.body.shippingCopy,undefined);assert.equal(f.getAsrCalls(),1);assert.equal(f.calls.posts,0);
+  assert.equal(f.calls.semantic,0);assert.equal(f.calls.genericModel,1);
+  const source=(await f.db.query<Record<string,any>>('SELECT message,is_test FROM ww_ai_chat_requests WHERE id=$1',[b.id])).rows[0];
+  assert.deepEqual(source,{message:ES,is_test:true});
+  const e=(await f.db.query<Record<string,any>>('SELECT transcript FROM ww_ai_evidence WHERE id=$1',[b.evidenceId])).rows[0];assert.equal(e.transcript,ES);
+  const before={...f.calls},status=await f.call(b,'a','voice-status');assert.equal(status.body.status,'complete');assert.equal(status.body.transcript,ES);
+  assert.deepEqual(f.calls,before);assert.equal(f.getAsrCalls(),1);assert.equal(JSON.stringify(status.body).includes('sessionHash'),false);
+  const p=await f.call({id:b.evidenceId},'a','process');assert.equal(p.response.status,200);assert.equal(p.body.transcript,ES);assert.deepEqual(f.calls,before);
+  const typed=await f.call({...b,message:ES});assert.equal(typed.response.status,409);assert.equal(typed.body.code,'voice_source');
+ }finally{await f.close();}
+});
+test('voice source, actor, session, route, cancellation and archived audio guards deny before ASR or print',async()=>{
+ const f=await fixture();
+ try{
+  const b=voiceBody(f);assert.equal((await f.call(b,'a','voice-reserve')).response.status,201);
+  for(const [changed,user] of [[b,'b'],[b,'aOtherSession'],[{...b,evidenceId:randomUUID()},'a'],[{...b,shippingRoute:{...route,printerId:99}},'a'],[{...b,isTest:true},'a']] as const){
+   const r=await f.call(changed,user as keyof typeof users,'voice-assist');assert.ok([403,409].includes(r.response.status),JSON.stringify(r.body));
+  }
+  const cancelled=await f.call(b,'a','voice-cancel');assert.equal(cancelled.body.cancelled,true);
+  await uploadVoice(f,b);assert.equal((await f.call(b,'a','voice-assist')).response.status,409);
+  assert.equal((await f.call(b,'a','voice-status')).body.status,'cancelled');
+  const reuse=voiceBody(f,{evidenceId:b.evidenceId});assert.equal((await f.call(reuse,'a','voice-reserve')).response.status,409);
+  const ordinary=voiceBody(f);await uploadVoice(f,ordinary);
+  assert.equal((await f.call(ordinary,'a','voice-reserve')).response.status,409);
+  assert.equal(f.getAsrCalls(),0);assert.equal(f.calls.posts,0);assert.equal(f.calls.semantic,0);
+ }finally{await f.close();}
+});
+test('voice EN label and ES slip execute once with canonical source and status-only replay',async t=>{
+ const health=await handleAi(new Request('http://localhost:3000/api/wild-wolf-ai?op=health'));
+ if(!(await health.json()).voiceExistingCopyEnabled){t.skip('Staged voice execution gate disabled; must run before enable release');return;}
+ const f=await fixture();
+ try{
+  for(const [message,language,document] of [[EN,'en','label'],[ES,'es','slip']] as const){
+   const b=voiceBody(f,{language});const reserve=await f.call(b,'a','voice-reserve');
+   assert.equal(reserve.response.status,201);assert.equal(reserve.body.executionEnabled,true,'voice release gate must be enabled for positive acceptance');
+   await uploadVoice(f,b);f.setAsr(message);
+   const r=await f.call(b,'a','voice-assist');assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.shippingCopy.status,'queued');
+   assert.equal(r.body.transcript,message);assert.equal(f.claimsSeen.at(-1)?.binding.document,document);
+   const source=(await f.db.query<Record<string,any>>("SELECT details FROM ww_ai_audit WHERE action='assist_caller_bound' AND entity_id=$1",[b.id])).rows[0].details;
+   assert.equal(source.mode,'voice_copy_capable');assert.equal(source.voiceSource.evidenceId,b.evidenceId);assert.equal(source.voiceSource.sourceHash,digest(wav));
+   assert.equal(source.voiceSource.transcriptHash,digest(message));assert.equal(source.dispatchAuthority,true);
+   const before={...f.calls},asr=f.getAsrCalls();const retry=await f.call(b,'a','voice-status');
+   assert.equal(retry.body.shippingCopy.status,'queued');assert.equal(retry.body.shippingCopy.reconciled,true);
+   assert.equal(f.calls.gets,before.gets+1);for(const key of ['semantic','genericModel','printers','preflight','posts','ops'] as const)assert.equal(f.calls[key],before[key]);
+   assert.equal(f.getAsrCalls(),asr);
+   const replay=await f.call(b,'a','voice-assist');assert.equal(replay.body.shippingCopy.status,'queued');assert.equal(f.getAsrCalls(),asr);
+  }
+  assert.equal(f.calls.posts,2);assert.equal(f.calls.semantic,2);assert.equal(f.calls.genericModel,0);
+ }finally{await f.close();}
+});
+test('voice lost acknowledgment and failed final response reconcile without new ASR, model, source or POST',async t=>{
+ const health=await handleAi(new Request('http://localhost:3000/api/wild-wolf-ai?op=health'));
+ if(!(await health.json()).voiceExistingCopyEnabled){t.skip('Staged voice execution gate disabled; must run before enable release');return;}
+ for(const options of [{lostAck:true},{failFinalReply:true}]){
+  const f=await fixture(options);
+  try{
+   const b=voiceBody(f);await f.call(b,'a','voice-reserve');await uploadVoice(f,b);
+   const first=await f.call(b,'a','voice-assist');assert.equal(f.calls.posts,1);
+   if(options.lostAck)assert.equal(first.body.shippingCopy.status,'unknown');else assert.equal(first.response.status,503);
+   const before={...f.calls},asr=f.getAsrCalls();f.setOpsOutage();f.setAsr('Never reread this');
+   const r=await f.call(b,'a','voice-status');assert.equal(r.body.shippingCopy.status,'queued');assert.equal(r.body.shippingCopy.reconciled,true);
+   for(const key of ['semantic','genericModel','printers','preflight','posts','ops'] as const)assert.equal(f.calls[key],before[key]);
+   assert.equal(f.calls.gets,before.gets+1);assert.equal(f.getAsrCalls(),asr);
+  }finally{await f.close();}
+ }
+});
+test('voice stop prevents new authority and issued ticket redemption while existing status remains available',async t=>{
+ const health=await handleAi(new Request('http://localhost:3000/api/wild-wolf-ai?op=health'));
+ if(!(await health.json()).voiceExistingCopyEnabled){t.skip('Staged voice execution gate disabled; must run before enable release');return;}
+ const f=await fixture();
+ try{
+  const b=voiceBody(f);await f.call(b,'a','voice-reserve');await uploadVoice(f,b);
+  assert.equal((await f.call(b,'a','voice-assist')).body.shippingCopy.status,'queued');
+  const claims=f.claimsSeen[0],ticket=issueShippingCopyTicket(claims.binding,'execute',secret).ticket;
+  process.env.WW_AI_VOICE_COPY_DISABLED='1';
+  const response=await handleAi(new Request('http://localhost:3000/api/wild-wolf-ai?op=shipping-copy-redeem',{headers:{authorization:'Bearer '+ticket}}));
+  assert.equal((await response.json()).dispatchAllowed,false);
+  assert.equal((await f.call(b,'a','voice-status')).body.shippingCopy.status,'queued');
+  const disabled=voiceBody(f);assert.equal((await f.call(disabled,'a','voice-reserve')).body.executionEnabled,false);
+  await uploadVoice(f,disabled);delete process.env.WW_AI_VOICE_COPY_DISABLED;
+  const before={...f.calls};const r=await f.call(disabled,'a','voice-assist');assert.equal(r.response.status,200);assert.equal(r.body.shippingCopy,undefined);
+  assert.equal(f.calls.posts,before.posts);assert.equal(f.calls.semantic,before.semantic);
+ }finally{delete process.env.WW_AI_VOICE_COPY_DISABLED;await f.close();}
+});

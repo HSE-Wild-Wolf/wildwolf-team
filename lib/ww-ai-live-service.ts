@@ -57,6 +57,8 @@ export function liveHandlers(d:Dependencies){
       const busy=(await c.query("SELECT id FROM ww_ai_live_sessions WHERE actor_id=$1 AND state NOT IN ('closed','failed') LIMIT 1",[a.id])).rows;
       ensure(!busy.length,'live_existing','Finish or reconcile the previous conversation before starting another / Termina la conversación anterior.',409);
       await c.query('SELECT pg_advisory_xact_lock(20261214)');
+      const voiceReserved=await c.query("SELECT id FROM ww_ai_audit WHERE action='voice_request_reserved' AND (entity_id=$1 OR details->>'evidenceId'=$2) LIMIT 1",[b.id,b.evidenceId]);
+      ensure(!voiceReserved.rows.length,'live_evidence','This recording belongs to an explicit voice request.',409);
       const evidence=(await c.query('SELECT uploader_id,entity_type,entity_id,is_test FROM ww_ai_evidence WHERE id=$1',[b.evidenceId])).rows[0];
       ensure(!evidence || evidence.uploader_id===a.id&&evidence.entity_type===type&&evidence.entity_id===entityId&&evidence.is_test===isTest,'live_evidence','Recording belongs to another context',409);
       await c.query('INSERT INTO ww_ai_live_sessions(id,actor_id,entity_type,entity_id,evidence_id,is_test,language,offer_hash,context_snapshot,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',[b.id,a.id,type,entityId,b.evidenceId,isTest,language,hash,JSON.stringify(context),new Date(Date.now()+LIVE_MS).toISOString()]);
