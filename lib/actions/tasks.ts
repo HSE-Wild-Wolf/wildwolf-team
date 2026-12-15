@@ -35,6 +35,10 @@ export async function createTaskAction(
 
   const { title, details, assignedToId, departmentId } = parsed.data;
 
+  if (assignedToId && departmentId) {
+    return { error: "Choose one target: a person or a department. / Elige un destinatario: una persona o un departamento." };
+  }
+
   let assignee = null;
   if (assignedToId) {
     assignee = await db.user.findUnique({ where: { id: assignedToId } });
