@@ -17,7 +17,7 @@ const schema={type:'object',additionalProperties:false,properties:{
   quantities:{type:'array',items:{type:'object',additionalProperties:false,properties:{value:{type:'number'},unit:{type:'string'},sourceText:{type:'string'},kind:{type:'string',enum:['finished_units','sorted_weight','other']},approximate:{type:'boolean'},requiresConfirmation:{type:'boolean',enum:[true]}},required:['value','unit','sourceText','kind','approximate','requiresConfirmation']}},
   sortoutReasons:{type:'array',items:{type:'string'}},qualityConcerns:{type:'array',items:{type:'string'}},positiveFeedback:{type:'array',items:{type:'string'}},safetyConcern:{type:'boolean'}},
   required:['language','managementTranslation','summary','employeeReply','quantities','sortoutReasons','qualityConcerns','positiveFeedback','safetyConcern']};
-async function request(path:string,body:unknown,deadline:number,multipart=false) {
+export async function request(path:string,body:unknown,deadline:number,multipart=false) {
   ensure(aiConfigured(),'ai_not_configured','Voice processing is not configured. Your original is saved / La transcripción no está configurada. El original está guardado.',503);
   const remaining=deadline-Date.now();
   ensure(remaining>1500,'ai_timeout','Processing needs more time. Your original is saved; retry / El procesamiento necesita más tiempo. Tu original está guardado; reintenta.',503);

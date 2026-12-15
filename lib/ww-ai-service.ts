@@ -8,6 +8,8 @@ import { workOrder, opsRead } from './ww-ai-source';
 import { customerOrderContext } from './ww-ai-order-context';
 import {readShippingPreflight} from './ww-ai-shipping-context';
 import {shippingCopyAuthorizations} from './ww-ai-shipping-copy-service';
+import {copyActions,copyRoute,copyReply,readCopyPrinters} from './ww-ai-copy-action';
+import {copyIntentCandidate,classifyCurrentCopyRequest} from './ww-ai-copy-intent';
 import { aiConfigured, analyzeEvidence, transcribe, assistEmployee } from './ww-ai-model';
 import { isInventorySession, countCandidate, proposedStatus, observedTime } from './ww-ai-counts';
 
@@ -349,32 +351,87 @@ async function chatHistory(a:Actor,url:URL) {
   const r=await pool().query("SELECT id,message,reply,state,created_at,is_test FROM ww_ai_chat_requests WHERE actor_id=$1 AND entity_type=$2 AND entity_id=$3 ORDER BY created_at DESC LIMIT 30",[a.id,type,id]);
   return json({messages:r.rows.reverse()});
 }
-async function assist(a:Actor,b:Record<string,unknown>) {
+const TYPED_COPY_EXECUTION_ENABLED=false;
+async function previewCopyIntent(a:Actor,b:Record<string,unknown>){
+  ensure(MANAGERS.includes(a.role)&&b.isTest===true,'copy_preview','Manager test preview required.',403);
+  ensure(uuid(b.id),'request_id','Invalid preview ID');
+  const message=text(b.message,12000);
+  ensure(message.trim(),'empty','Supply a preview message.');
+  const job=await reserveModelJob(a,'assist',String(b.id));
+  try{
+    const plan=await classifyCurrentCopyRequest(message,b.language==='es'?'es':'en',Date.now()+40000);
+    await transaction(async c=>{
+      await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({copyIntentPreview:true})]);
+      await audit(c,a,'shipping_copy_intent_previewed',String(b.id),{decision:plan.decision,reason:plan.reason,orderId:plan.orderId,isTest:true,executionEnabled:false});
+    });
+    return json({plan,executionEnabled:false,printQueued:false,postagePurchased:false,physicalPrintVerified:false});
+  }catch(e){await pool().query("UPDATE ww_ai_model_usage SET status='failed',completed_at=now() WHERE id=$1",[job]);throw e;}
+}
+type CopyCaller={allowShippingCopy:boolean;sessionHash:string};
+async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowShippingCopy:false,sessionHash:''}) {
   ensure(uuid(b.id),'request_id','Invalid question ID');
   const type=text(b.entityType,20),id=text(b.entityId,100),message=text(b.message,12000).trim();
   ensure(message,'empty','Ask a question / Haz una pregunta.');
-  const isTest=b.isTest===true || a.id.startsWith('ww-ai-verification-');
+  const isTest=b.isTest===true || /^ww-ai-verification-/i.test(a.id);
   ensure(!isTest || MANAGERS.includes(a.role),'test_permission','Manager access required for test questions',403);
-  await entity(type,id);
+  const enabled=caller.allowShippingCopy&&!isTest,dispatchEnabled=TYPED_COPY_EXECUTION_ENABLED||process.env.NODE_ENV==='test',route=enabled?copyRoute(b.shippingRoute):null;
+  const scope={mode:enabled?'copy_capable':'read_only',shippingRoute:route,sessionHash:enabled?caller.sessionHash:null};
+  ensure(type==='general'||type==='work_order','entity','Invalid context / Contexto inválido.');
   const claimed=await transaction(async c=>{
-    const r=await c.query('SELECT * FROM ww_ai_chat_requests WHERE id=$1 FOR UPDATE',[b.id]);
-    if(r.rows.length){const prior=r.rows[0];ensure(prior.actor_id===a.id && prior.entity_type===type && prior.entity_id===id && prior.message===message && prior.is_test===isTest,'conflict','Question ID already used',409);if(prior.state==='complete')return {reply:prior.reply};ensure(prior.state==='failed' || new Date(prior.updated_at).getTime()<Date.now()-120000,'processing','Your question is already processing / Tu pregunta ya se está procesando.',409);await c.query("UPDATE ww_ai_chat_requests SET state='pending',updated_at=now() WHERE id=$1",[b.id]);}
-    else await c.query('INSERT INTO ww_ai_chat_requests(id,actor_id,entity_type,entity_id,message,is_test) VALUES($1,$2,$3,$4,$5,$6)',[b.id,a.id,type,id,message,isTest]);
-    return {reply:null};
+    const inserted=await c.query('INSERT INTO ww_ai_chat_requests(id,actor_id,entity_type,entity_id,message,is_test) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO NOTHING RETURNING id',[b.id,a.id,type,id,message,isTest]);
+    const prior=(await c.query('SELECT * FROM ww_ai_chat_requests WHERE id=$1 FOR UPDATE',[b.id])).rows[0];
+    ensure(prior&&prior.actor_id===a.id&&prior.entity_type===type&&prior.entity_id===id&&prior.message===message&&prior.is_test===isTest,'conflict','Question ID already used',409);
+    let dispatchAuthority=enabled&&dispatchEnabled;
+    if(inserted.rows.length)await audit(c,a,'assist_caller_bound',String(b.id),{...scope,dispatchAuthority});
+    else{
+      const saved=(await c.query("SELECT details FROM ww_ai_audit WHERE action='assist_caller_bound' AND actor_id=$1 AND entity_id=$2 ORDER BY created_at ASC LIMIT 1",[a.id,b.id])).rows[0]?.details||{mode:'read_only',shippingRoute:null};
+      ensure(saved.mode===scope.mode&&(saved.sessionHash??null)===scope.sessionHash&&JSON.stringify(copyRoute(saved.shippingRoute))===JSON.stringify(route),'caller_conflict','This request belongs to its original read-only or print destination context. Start a new message / Inicia un mensaje nuevo.',409);
+      dispatchAuthority=saved.dispatchAuthority===true;
+      if(prior.state==='complete')return {reply:prior.reply,dispatchAuthority};
+      ensure(prior.state==='failed'||new Date(prior.updated_at).getTime()<Date.now()-120000,'processing','Your question is already processing / Tu pregunta ya se está procesando.',409);
+      await c.query("UPDATE ww_ai_chat_requests SET state='pending',updated_at=now() WHERE id=$1",[b.id]);
+    }
+    return {reply:null,dispatchAuthority};
   });
-  if(claimed.reply){
-    const audit=(await pool().query("SELECT details->'shippingPreflights' AS checks FROM ww_ai_audit WHERE action='employee_assisted' AND entity_id=$1 AND actor_id=$2 AND details->>'entityType'=$3 AND details->>'entityId'=$4 ORDER BY created_at DESC LIMIT 1",[b.id,a.id,type,id])).rows[0];
-    return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(audit?.checks)?audit.checks:[]});
-  }
+  const deadline=Date.now()+45000,language=b.language==='es'?'es':'en';
   let job:string | number | undefined;
+  const actions=copyActions({database:{query:(sql,args)=>pool().query(sql,args)},transaction:run=>transaction(c=>run({query:(sql,args)=>c.query(sql,args)})),secret:()=>process.env.SESSION_SECRET});
+  async function finishCopy(result:{reply:string;shippingCopy:unknown}){
+    await transaction(async c=>{
+      await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,result.reply]);
+      if(job)await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({currentCopyIntent:true})]);
+      await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,shippingPreflights:[],shippingCopy:result.shippingCopy});
+    });
+    return json({...result,inventoryPosted:false,shippingPreflights:[]});
+  }
   try{
+    if(enabled){
+      // Existing authorizations always reconcile by status before any new model,
+      // source lookup or dispatch. A failed final reply cannot resend a copy.
+      const recovered=await actions.recover(String(b.id),a.id,caller.sessionHash,language,deadline);
+      if(recovered)return await finishCopy(recovered);
+    }
+    if(claimed.reply){
+      const saved=(await pool().query("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND entity_id=$1 AND actor_id=$2 AND details->>'entityType'=$3 AND details->>'entityId'=$4 ORDER BY created_at DESC LIMIT 1",[b.id,a.id,type,id])).rows[0]?.details;
+      return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(saved?.shippingPreflights)?saved.shippingPreflights:[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{})});
+    }
+    await entity(type,id);
     job=await reserveModelJob(a,'assist',String(b.id));
+    if(enabled&&dispatchEnabled&&claimed.dispatchAuthority&&copyIntentCandidate(message)){
+      const plan=await classifyCurrentCopyRequest(message,language,deadline);
+      if(plan.decision==='clarify')return await finishCopy({reply:copyReply('reference_required',null,null,language),shippingCopy:{version:1,status:'reference_required',requestId:b.id,postagePurchased:false,physicalPrintVerified:false}});
+      if(plan.decision==='execute'){
+        const result=await actions.execute({requestId:String(b.id),actorId:a.id,entityType:type,entityId:id,sessionHash:caller.sessionHash,route,language,deadline,plan});
+        // Deterministic receipt, never a second model's assertion of success.
+        return await finishCopy(result);
+      }
+    }
     const baseContext=await modelContext(type,id,isTest);
     const customerOrders=await customerOrderContext(message);
     const context={...baseContext,...(customerOrders?{customerOrders}:{})};
     const history=await pool().query("SELECT message,reply FROM ww_ai_chat_requests WHERE actor_id=$1 AND entity_type=$2 AND entity_id=$3 AND state='complete' AND is_test=$4 ORDER BY created_at DESC LIMIT 8",[a.id,type,id,isTest]);
-    const shippingPreflights:unknown[]=[],deadline=Date.now()+45000;
-    const result=await assistEmployee(context,message,history.rows.reverse(),b.language==='es'?'es':'en',deadline,{shippingPreflight:async args=>{
+    const shippingPreflights:unknown[]=[];
+    const result=await assistEmployee(context,message,history.rows.reverse(),language,deadline,{shippingPreflight:async args=>{
       const active=await pool().query('SELECT id FROM "User" WHERE id=$1 AND active',[a.id]);
       ensure(active.rows.length,'actor_changed','Your profile changed. Sign in again / Tu perfil cambió. Inicia sesión otra vez.',403);
       const snapshot=await readShippingPreflight(args,deadline);
@@ -383,10 +440,15 @@ async function assist(a:Actor,b:Record<string,unknown>) {
     }});
     await transaction(async c=>{
       await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,result.reply]);
-      await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify(result.usage || {})]);
+      await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify(result.usage||{})]);
       await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,customerOrders,shippingPreflights});
-    });return json({reply:result.reply,inventoryPosted:false,shippingPreflights});
-  }catch(err){await pool().query("UPDATE ww_ai_chat_requests SET state='failed',updated_at=now() WHERE id=$1",[b.id]);if(job)await pool().query("UPDATE ww_ai_model_usage SET status='failed',completed_at=now() WHERE id=$1",[job]);throw err;}
+    });
+    return json({reply:result.reply,inventoryPosted:false,shippingPreflights});
+  }catch(err){
+    await pool().query("UPDATE ww_ai_chat_requests SET state='failed',updated_at=now() WHERE id=$1",[b.id]);
+    if(job)await pool().query("UPDATE ww_ai_model_usage SET status='failed',completed_at=now() WHERE id=$1",[job]);
+    throw err;
+  }
 }
 function countRows(e:Record<string,any>){
   const candidates=Array.isArray(e.analysis?.inventoryCounts)?e.analysis.inventoryCounts:[];
@@ -469,12 +531,12 @@ async function exportInventoryCounts(a:Actor,url:URL){
   });
   return json({records,unprocessed:result.rows.slice(0,500).filter(e=>e.processing_status!=='complete'||!Array.isArray(e.analysis?.inventoryCounts)||!e.analysis.inventoryCounts.length).map(e=>({evidenceId:e.id,sessionId:e.entity_id,processingStatus:e.processing_status})),truncated:result.rows.length>500,inventoryPosted:false});
 }
-const liveVoice=liveHandlers({pool,transaction,entity,audit,reserve:reserveModelJob,assist,schedule:after});
+const liveVoice=liveHandlers({pool,transaction,entity,audit,reserve:reserveModelJob,assist:(a,b)=>assist(a,b,{allowShippingCopy:false,sessionHash:''}),schedule:after});
 export async function handleAi(req:Request) {
   try {
     checkOrigin(req);
     const url=new URL(req.url), op=url.searchParams.get('op') || 'session';
-    if(op==='health' && req.method==='GET')return json({release:'ww-ai-live-pilot-1',liveVoicePilot:{scope:'manager_read_only',maxConversationMs:120000,serverWatchdog:'best_effort'},inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
+    if(op==='health' && req.method==='GET')return json({release:'ww-ai-live-pilot-1',liveVoicePilot:{scope:'manager_read_only',maxConversationMs:120000,serverWatchdog:'best_effort'},typedExistingCopyEnabled:TYPED_COPY_EXECUTION_ENABLED,shippingCopyPreview:true,inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
     if(op==='people' && req.method==='GET'){const people=await pool().query('SELECT id,name,"preferredLang" FROM "User" WHERE active ORDER BY name,id');return json({people:people.rows,signIn:'name-selection'});}
     if(op==='login' && req.method==='POST')return await login(req,await input(req));
     if(op==='shipping-copy-redeem' && req.method==='GET'){
@@ -501,6 +563,7 @@ export async function handleAi(req:Request) {
       if(token)await pool().query('DELETE FROM ww_ai_sessions WHERE token_hash=$1',[digest(token)]);
       return json({signedOut:true},200,{'Set-Cookie':`${COOKIE}=; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=0`});
     }
+    if(op==='shipping-printers' && req.method==='GET')return json(await readCopyPrinters());
     if(op==='context' && req.method==='GET')return json({context:await entity(url.searchParams.get('entityType') || 'work_order',url.searchParams.get('entityId'))});
     if(op==='workorders' && req.method==='GET')return json({workOrders:await opsRead('work_orders','select=id,wo_id,sku_id,qty,qty_done,status,needby,assign&status=not.in.(done,cancelled)&order=sort_order.asc,created_at.desc&limit=100')});
     if(op==='list' && req.method==='GET')return await list(url,a);
@@ -512,6 +575,7 @@ export async function handleAi(req:Request) {
     if(req.method==='POST') {
       const b=await input(req);
       ensure(b.actorId===undefined || b.actorId===a.id,'actor_changed','The employee changed. Sign in again / Cambió la persona. Inicia sesión otra vez.',403);
+      if(op==='shipping-copy-preview')return await previewCopyIntent(a,b);
       if(op==='inventory-count-ticket')return await issueCountTicket(a,b);
       if(op==='inventory-count-push-ticket')return await issueCountPushTicket(a,b);
       if(op==='live-create')return json(await liveVoice.create(a,b),201);
@@ -525,7 +589,10 @@ export async function handleAi(req:Request) {
       if(op==='outcome')return await outcome(a,b);
       if(op==='frame')return await frame(a,b);
       if(op==='process')return await processEvidence(a,b);
-      if(op==='assist')return await assist(a,b);
+      if(op==='assist'){
+        const token=(req.headers.get('cookie')||'').match(/(?:^|;\s*)ww_ai_session=([a-f0-9]{64})(?:;|$)/)?.[1]||'';
+        return await assist(a,b,{allowShippingCopy:true,sessionHash:digest(token)});
+      }
     }
     throw new ApiError(404,'operation','This feature is not available yet / Esta función aún no está disponible.');
   } catch(e) {
