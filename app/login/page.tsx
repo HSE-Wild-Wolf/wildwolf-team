@@ -12,13 +12,11 @@ export default async function LoginPage() {
   const rawUsers = await db.user.findMany({
     where: { active: true },
     orderBy: { name: "asc" },
-    select: { id: true, name: true, role: true, pinHash: true },
+    select: { id: true, name: true },
   });
   const users = rawUsers.map((u) => ({
     id: u.id,
     name: u.name,
-    role: u.role,
-    hasPin: !!u.pinHash,
   }));
 
   return (
@@ -30,7 +28,8 @@ export default async function LoginPage() {
             Wild <span className="text-orange-600">Wolf</span> Warehouse
           </h1>
           <p className="text-neutral-400 mt-1">
-            Sign in to post, manage, or get notifications — no profile? Just browse instead.
+            Select your name to continue. No PIN or verification code.
+            <br />Elige tu nombre para continuar. Sin PIN ni código.
           </p>
         </div>
         {users.length === 0 ? (

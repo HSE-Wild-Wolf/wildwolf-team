@@ -1,6 +1,5 @@
 import { randomBytes, timingSafeEqual, createHmac } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
-import bcrypt from 'bcryptjs';
 import { ApiError, ensure, text, uuid, digest, MAX_BYTES, CHUNK_BYTES, validMedia, sortoutMeasurement, disposition, byteRange, easternDay } from './ww-ai-rules';
 import { workOrder, opsRead } from './ww-ai-source';
 import { aiConfigured, analyzeEvidence, transcribe, assistEmployee } from './ww-ai-model';
@@ -43,8 +42,8 @@ function checkOrigin(req:Request) {
 }
 async function actor(req:Request):Promise<Actor> {
   const token=(req.headers.get('cookie') || '').split(';').map(v=>v.trim()).find(v=>v.startsWith(COOKIE+'='))?.slice(COOKIE.length+1) || '';
-  ensure(/^[a-f0-9]{64}$/.test(token),'sign_in','Sign in with your Warehouse name and PIN / Inicia sesión con tu nombre y PIN.',401);
-  const r=await pool().query('SELECT u.id,u.name,u.role,u."preferredLang" FROM ww_ai_sessions s JOIN "User" u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at>now() AND u.active AND u."pinHash" IS NOT NULL',[digest(token)]);
+  ensure(/^[a-f0-9]{64}$/.test(token),'sign_in','Select your Warehouse name / Elige tu nombre de Almacén.',401);
+  const r=await pool().query('SELECT u.id,u.name,u.role,u."preferredLang" FROM ww_ai_sessions s JOIN "User" u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.expires_at>now() AND u.active',[digest(token)]);
   ensure(r.rows.length,'sign_in','Your session expired. Sign in again / Tu sesión venció. Inicia sesión otra vez.',401);
   return r.rows[0];
 }
@@ -57,19 +56,19 @@ async function input(req:Request) {
   catch(e) { if(e instanceof ApiError)throw e; throw new ApiError(400,'request','Invalid request / Solicitud no válida.'); }
 }
 async function login(req:Request,b:Record<string,unknown>) {
-  const name=text(b.name,100).trim(), pin=text(b.pin,100);
-  ensure(name && /^\d{4,12}$/.test(pin),'sign_in','Use your Warehouse name and PIN / Usa tu nombre y PIN de Almacén.',401);
+  const userId=text(b.userId??'',100).trim(), name=text(b.name??'',100).trim();
+  ensure(userId || name,'sign_in','Select your name / Elige tu nombre.',401);
   const ip=(req.headers.get('x-ww-ai-proxy')?req.headers.get('x-ww-client-ip'):null) || req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
   const salt=process.env.SESSION_SECRET;
   ensure(salt,'configuration','Sign-in temporarily unavailable / Inicio de sesión no disponible.',503);
-  const ipHash=digest(salt+':'+ip), subject=digest(salt+':'+name.toLowerCase());
+  const ipHash=digest(salt+':'+ip), subject=digest(salt+':'+(userId||name.toLowerCase()));
   const result=await transaction(async c=>{
     await c.query('SELECT pg_advisory_xact_lock(hashtext($1))',[subject]);
     const count=await c.query("SELECT count(*) FILTER(WHERE subject_hash=$1 AND NOT succeeded)::int as subject, count(*) FILTER(WHERE ip_hash=$2 AND NOT succeeded)::int as ip FROM ww_ai_login_attempts WHERE created_at>now()-interval '15 minutes'",[subject,ipHash]);
     ensure(count.rows[0].subject<5 && count.rows[0].ip<30,'slow_down','Too many attempts. Try in 15 minutes / Demasiados intentos. Intenta en 15 minutos.',429);
-    const users=await c.query('SELECT id,name,role,"preferredLang","pinHash" FROM "User" WHERE active AND lower(name)=lower($1)',[name]);
+    const users=await c.query('SELECT id,name,role,"preferredLang" FROM "User" WHERE active AND '+(userId?'id=$1':'lower(name)=lower($1)'),[userId||name]);
     const user=users.rows.length===1 ? users.rows[0] : null;
-    const valid=!!(user?.pinHash && await bcrypt.compare(pin,user.pinHash));
+    const valid=!!user;
     await c.query('INSERT INTO ww_ai_login_attempts(subject_hash,ip_hash,succeeded) VALUES($1,$2,$3)',[subject,ipHash,valid]);
     if(!valid)return null;
     const token=randomBytes(32).toString('hex');
@@ -77,7 +76,7 @@ async function login(req:Request,b:Record<string,unknown>) {
     await audit(c,user,'sign_in',user.id);
     return {token,user};
   });
-  ensure(result,'sign_in','Name or PIN not recognized. Profiles without a PIN cannot open private evidence / Nombre o PIN incorrecto. Los perfiles sin PIN no pueden abrir evidencia privada.',401);
+  ensure(result,'sign_in','Select an active employee profile / Elige un perfil de empleado activo.',401);
   return json({user:safeActor(result.user),aiConfigured:aiConfigured()},200,{'Set-Cookie':`${COOKIE}=${result.token}; Path=/api; HttpOnly; Secure; SameSite=Strict; Max-Age=1209600`});
 }
 async function entity(type:unknown,id:unknown) {
@@ -390,7 +389,7 @@ async function redeemCountTicket(req:Request){
   ensure(sameSecret(sig,countTicketSignature(body)),'ticket_denied','Invalid count transfer authorization.',403);
   let p;try{p=JSON.parse(Buffer.from(body,'base64url').toString('utf8'));}catch{throw new ApiError(403,'ticket_denied','Invalid count transfer authorization.');}
   ensure(p?.scope==='count-review-only' && uuid(p.evidenceId) && typeof p.actorId==='string' && Number.isFinite(p.exp) && p.exp>Date.now() && p.exp<=Date.now()+10*60*1000,'ticket_denied','Expired or invalid transfer authorization.',403);
-  const active=await pool().query('SELECT id,role FROM "User" WHERE id=$1 AND active AND "pinHash" IS NOT NULL',[p.actorId]);
+  const active=await pool().query('SELECT id,role FROM "User" WHERE id=$1 AND active',[p.actorId]);
   ensure(active.rows.length===1,'ticket_denied','Account is no longer active.',403);
   const e=await evidenceRecord(p.evidenceId);
   ensure(isInventorySession(e.entity_type,e.entity_id) && !e.is_test && e.upload_status==='uploaded' && e.processing_status==='complete' && (e.uploader_id===p.actorId||MANAGERS.includes(active.rows[0].role)),'ticket_denied','Evidence is not authorized for transfer.',403);
@@ -420,7 +419,7 @@ async function redeemCountPushTicket(req:Request){
   ensure(sameSecret(sig,countTicketSignature(body)),'ticket_denied','Invalid count push authorization.',403);
   let p;try{p=JSON.parse(Buffer.from(body,'base64url').toString('utf8'));}catch{throw new ApiError(403,'ticket_denied','Invalid count push authorization.');}
   ensure(p?.scope==='count-push-only' && uuid(p.evidenceId) && typeof p.actorId==='string' && Number.isFinite(p.exp) && p.exp>Date.now() && p.exp<=Date.now()+2*60*1000 && Number.isSafeInteger(p.quantity) && p.quantity>=0 && typeof p.confirmedAtUtc==='string' && Number.isFinite(Date.parse(p.confirmedAtUtc)),'ticket_denied','Expired or invalid count push authorization.',403);
-  const active=await pool().query('SELECT id,name,role FROM "User" WHERE id=$1 AND active AND "pinHash" IS NOT NULL',[p.actorId]);
+  const active=await pool().query('SELECT id,name,role FROM "User" WHERE id=$1 AND active',[p.actorId]);
   ensure(active.rows.length===1 && canPushInventory(active.rows[0]),'ticket_denied','Account is not authorized to push inventory.',403);
   const e=await evidenceRecord(p.evidenceId);
   ensure(isInventorySession(e.entity_type,e.entity_id) && !e.is_test && e.upload_status==='uploaded' && e.processing_status==='complete','ticket_denied','Evidence is not authorized for push.',403);
@@ -449,6 +448,7 @@ export async function handleAi(req:Request) {
     checkOrigin(req);
     const url=new URL(req.url), op=url.searchParams.get('op') || 'session';
     if(op==='health' && req.method==='GET')return json({release:'ww-ai-voice-4-inventory',inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
+    if(op==='people' && req.method==='GET'){const people=await pool().query('SELECT id,name,"preferredLang" FROM "User" WHERE active ORDER BY name,id');return json({people:people.rows,signIn:'name-selection'});}
     if(op==='login' && req.method==='POST')return await login(req,await input(req));
     if(op==='inventory-count-redeem' && req.method==='GET')return await redeemCountTicket(req);
     if(op==='inventory-count-push-redeem' && req.method==='GET')return await redeemCountPushTicket(req);

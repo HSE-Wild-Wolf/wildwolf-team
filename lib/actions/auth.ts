@@ -1,7 +1,6 @@
 "use server";
 
 import { redirect } from "next/navigation";
-import bcrypt from "bcryptjs";
 import { db } from "@/lib/db";
 import { createSession, destroySession } from "@/lib/auth";
 
@@ -12,7 +11,6 @@ export async function loginAction(
   formData: FormData
 ): Promise<LoginState> {
   const userId = String(formData.get("userId") ?? "");
-  const pin = String(formData.get("pin") ?? "");
 
   if (!userId) {
     return { error: "Select your name." };
@@ -23,22 +21,7 @@ export async function loginAction(
     return { error: "Account not found." };
   }
 
-  // No PIN on file for this profile — a deliberate lightweight tier for
-  // people who just need to receive notifications, not manage anything.
-  if (!user.pinHash) {
-    await createSession({ userId: user.id, name: user.name, role: user.role });
-    redirect("/");
-  }
-
-  if (!pin) {
-    return { error: "Enter your PIN." };
-  }
-
-  const valid = await bcrypt.compare(pin, user.pinHash);
-  if (!valid) {
-    return { error: "Incorrect PIN." };
-  }
-
+  // Owner-selected policy: choose an active profile; no PIN or one-time code.
   await createSession({ userId: user.id, name: user.name, role: user.role });
   redirect("/");
 }

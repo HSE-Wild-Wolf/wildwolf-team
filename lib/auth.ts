@@ -69,30 +69,6 @@ export async function getCurrentUser() {
   return user;
 }
 
-export const AUTO_LOGIN_USER_NAME = "Admin";
-
-export async function getOrCreateAutoUser() {
-  const existing = await db.user.findFirst({
-    where: { active: true },
-    orderBy: { createdAt: "asc" },
-  });
-  if (existing) return existing;
-
-  return db.user.create({
-    data: { name: AUTO_LOGIN_USER_NAME, role: "ADMIN" },
-  });
-}
-
-// Bootstrap mode: as long as nobody in the system has a PIN set yet,
-// there's no way for anyone to sign in "for real" — so the very first
-// visit auto-logs in as an admin (via /api/auto-login) so someone can
-// reach Team and set up their name + PIN. The moment any PIN exists,
-// this closes and everyone needs a real name + PIN to sign in.
-async function isBootstrapEligible() {
-  const pinnedUserCount = await db.user.count({ where: { pinHash: { not: null } } });
-  return pinnedUserCount === 0;
-}
-
 // Viewing the app (dashboard, briefs, alerts, reports) never requires
 // signing in — use getCurrentUser() directly for read-only pages. This
 // is only for pages/actions that write data or manage the team.
@@ -100,9 +76,7 @@ export async function requireUser() {
   const user = await getCurrentUser();
   if (user) return user;
 
-  if (await isBootstrapEligible()) {
-    redirect("/api/auto-login");
-  }
+  // Always select a person, including on a shared station.
   redirect("/login");
 }
 

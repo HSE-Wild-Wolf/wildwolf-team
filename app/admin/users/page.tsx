@@ -4,7 +4,7 @@ import { requireRole } from "@/lib/auth";
 import { db } from "@/lib/db";
 import AddUserForm from "./add-user-form";
 import DepartmentManager from "./department-manager";
-import { RoleSelect, ActiveToggle, NameEditor, ResetPinControl, DepartmentSelect } from "./user-row-controls";
+import { RoleSelect, ActiveToggle, NameEditor, DepartmentSelect } from "./user-row-controls";
 
 export default async function AdminUsersPage() {
   const currentUser = await requireRole(["ADMIN"]);
@@ -18,11 +18,8 @@ export default async function AdminUsersPage() {
     <AppShell>
       <h1 className="text-xl font-bold text-black mb-6">Team</h1>
       <p className="text-sm text-neutral-400 mb-6">
-        Anyone can browse the app without signing in. People with a PIN can sign in to post
-        briefs, report inventory, submit end-of-day reports, or manage the team. People added
-        without a PIN can still tap their name to sign in and turn on notifications — for
-        @mentions and task pings — without unlocking any of that. Deactivate someone to remove
-        their sign-in access entirely.
+        Select an active person’s name to sign in. No PIN or email/text code is required.
+        Existing roles control which tools are shown. Deactivate a person to remove their access.
       </p>
 
       <div className="mb-6">
@@ -41,7 +38,6 @@ export default async function AdminUsersPage() {
               <th className="text-left px-4 py-2.5 font-medium">Role</th>
               <th className="text-left px-4 py-2.5 font-medium">Department</th>
               <th className="text-left px-4 py-2.5 font-medium">Status</th>
-              <th className="text-left px-4 py-2.5 font-medium">PIN</th>
               <th className="text-left px-4 py-2.5 font-medium"></th>
             </tr>
           </thead>
@@ -62,9 +58,6 @@ export default async function AdminUsersPage() {
                 </td>
                 <td className="px-4 py-3">
                   <ActiveToggle userId={u.id} active={u.active} />
-                </td>
-                <td className="px-4 py-3">
-                  <ResetPinControl userId={u.id} hasPin={!!u.pinHash} />
                 </td>
                 <td className="px-4 py-3">
                   <Link

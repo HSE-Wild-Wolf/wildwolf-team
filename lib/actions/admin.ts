@@ -11,7 +11,6 @@ const pinSchema = z.string().trim().regex(/^\d{4}$/, "PIN must be exactly 4 digi
 const createUserSchema = z.object({
   name: z.string().trim().min(1, "Name is required").max(100),
   role: z.enum(["ADMIN", "MANAGER", "EMPLOYEE"]),
-  pin: z.union([pinSchema, z.literal("")]),
 });
 
 export type AdminFormState = { error?: string; success?: string };
@@ -25,17 +24,14 @@ export async function createUserAction(
   const parsed = createUserSchema.safeParse({
     name: formData.get("name"),
     role: formData.get("role"),
-    pin: formData.get("pin"),
   });
 
   if (!parsed.success) {
     return { error: parsed.error.issues[0]?.message ?? "Invalid input." };
   }
 
-  const pinHash = parsed.data.pin ? await bcrypt.hash(parsed.data.pin, 10) : null;
-
   await db.user.create({
-    data: { name: parsed.data.name, role: parsed.data.role, pinHash },
+    data: { name: parsed.data.name, role: parsed.data.role },
   });
 
   revalidatePath("/admin/users");
