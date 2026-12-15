@@ -1,0 +1,7 @@
+# Saved supply report status
+
+Reopening the original AI supply draft now shows its exact saved edited item, details, recorded OPEN/RESOLVED state, saved/resolution timestamps and the correct existing inventory-list filter. The original request stays separate. Check current status uses a normal full-page GET of that same actor-bound source, so it does not depend on client navigation cache. A saved report or recorded restocked resolution does not establish manager notification delivery or a physical shelf check.
+
+The current active person and completed immutable source must match the reporter and unique aiChatRequestId before any receipt is shown. Test drafts never query operational receipts. Failed/malformed/mismatched lookups show unavailable and suppress the submit form; a genuinely absent receipt still allows the existing reviewed manual form. Legacy missing resolution or time stays unrecorded. No alert/task creation, re-notification, resolution/reopen action, inventory/synchronization change, schema migration or new grant is added by viewing or refreshing this page.
+
+Positive saved-state rendering is verified with isolated synthetic data and actual page/auth/source/helper/React rendering. Production QA must remain read-only; do not create, resolve or notify real reports as a test. Revert the feature commit through the existing Git deployment branches to roll back; preserve reports, originals, source IDs and existing uniqueness constraints.
