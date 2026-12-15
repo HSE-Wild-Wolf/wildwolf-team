@@ -351,7 +351,8 @@ async function chatHistory(a:Actor,url:URL) {
   const r=await pool().query("SELECT id,message,reply,state,created_at,is_test FROM ww_ai_chat_requests WHERE actor_id=$1 AND entity_type=$2 AND entity_id=$3 ORDER BY created_at DESC LIMIT 30",[a.id,type,id]);
   return json({messages:r.rows.reverse()});
 }
-const TYPED_COPY_EXECUTION_ENABLED=false;
+const TYPED_COPY_EXECUTION_ENABLED=true;
+const typedCopyDispatchEnabled=()=>TYPED_COPY_EXECUTION_ENABLED&&process.env.WW_AI_TYPED_COPY_DISABLED!=='1';
 async function previewCopyIntent(a:Actor,b:Record<string,unknown>){
   ensure(MANAGERS.includes(a.role)&&b.isTest===true,'copy_preview','Manager test preview required.',403);
   ensure(uuid(b.id),'request_id','Invalid preview ID');
@@ -374,7 +375,7 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
   ensure(message,'empty','Ask a question / Haz una pregunta.');
   const isTest=b.isTest===true || /^ww-ai-verification-/i.test(a.id);
   ensure(!isTest || MANAGERS.includes(a.role),'test_permission','Manager access required for test questions',403);
-  const enabled=caller.allowShippingCopy&&!isTest,dispatchEnabled=TYPED_COPY_EXECUTION_ENABLED||process.env.NODE_ENV==='test',route=enabled?copyRoute(b.shippingRoute):null;
+  const enabled=caller.allowShippingCopy&&!isTest,dispatchEnabled=typedCopyDispatchEnabled(),route=enabled?copyRoute(b.shippingRoute):null;
   const scope={mode:enabled?'copy_capable':'read_only',shippingRoute:route,sessionHash:enabled?caller.sessionHash:null};
   ensure(type==='general'||type==='work_order','entity','Invalid context / Contexto inválido.');
   const claimed=await transaction(async c=>{
@@ -536,14 +537,15 @@ export async function handleAi(req:Request) {
   try {
     checkOrigin(req);
     const url=new URL(req.url), op=url.searchParams.get('op') || 'session';
-    if(op==='health' && req.method==='GET')return json({release:'ww-ai-live-pilot-1',liveVoicePilot:{scope:'manager_read_only',maxConversationMs:120000,serverWatchdog:'best_effort'},typedExistingCopyEnabled:TYPED_COPY_EXECUTION_ENABLED,shippingCopyPreview:true,inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
+    if(op==='health' && req.method==='GET')return json({release:'ww-ai-live-pilot-1',liveVoicePilot:{scope:'manager_read_only',maxConversationMs:120000,serverWatchdog:'best_effort'},typedExistingCopyEnabled:typedCopyDispatchEnabled(),shippingCopyPreview:true,inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
     if(op==='people' && req.method==='GET'){const people=await pool().query('SELECT id,name,"preferredLang" FROM "User" WHERE active ORDER BY name,id');return json({people:people.rows,signIn:'name-selection'});}
     if(op==='login' && req.method==='POST')return await login(req,await input(req));
     if(op==='shipping-copy-redeem' && req.method==='GET'){
       const ticket=(req.headers.get('authorization')||'').match(/^Bearer ([A-Za-z0-9_-]{1,5500}\.[A-Za-z0-9_-]{43})$/)?.[1]||'';
       ensure(ticket,'shipping_copy_denied','Copy authorization required.',401);
       const copies=shippingCopyAuthorizations({database:{query:(sql,args)=>pool().query(sql,args)},transaction:run=>transaction(c=>run({query:(sql,args)=>c.query(sql,args)})),secret:()=>process.env.SESSION_SECRET});
-      return json(await copies.redeem(ticket));
+      const authorization=await copies.redeem(ticket);
+      return json({...authorization,dispatchAllowed:authorization.dispatchAllowed&&typedCopyDispatchEnabled()});
     }
     if(op==='inventory-count-redeem' && req.method==='GET')return await redeemCountTicket(req);
     if(op==='inventory-count-push-redeem' && req.method==='GET')return await redeemCountPushTicket(req);

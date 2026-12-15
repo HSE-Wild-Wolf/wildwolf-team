@@ -6,7 +6,7 @@ import {PGlite} from '@electric-sql/pglite';
 import type {Pool} from 'pg';
 import {handleAi,installAiTestPool} from '../lib/ww-ai-service';
 import {digest} from '../lib/ww-ai-rules';
-import {verifyShippingCopyTicket} from '../lib/ww-ai-shipping-copy';
+import {verifyShippingCopyTicket,issueShippingCopyTicket} from '../lib/ww-ai-shipping-copy';
 
 const ORDER='1730000000000000001',TRACK='1Z1234567890123456',secret='synthetic-copy-assist-secret-only';
 const route={version:1,requestedPrinterId:11,printerId:22,station:'Synthetic Pack Station'};
@@ -209,10 +209,15 @@ test('stored work-order copy status remains available during an Ops outage witho
 });
 
 test('production execution kill gate preserves queued recovery and never promotes a flag-disabled original request',async()=>{
-  const f=await fixture(),savedEnvironment=process.env.NODE_ENV;
+  const f=await fixture(),savedEnvironment=process.env.NODE_ENV,savedDisable=process.env.WW_AI_TYPED_COPY_DISABLED;
   try{
     const queuedRequest=f.request();assert.equal((await f.call(queuedRequest)).body.shippingCopy.status,'queued');
-    const before={...f.calls};Object.assign(process.env,{NODE_ENV:'production'});
+    const grant=(await f.db.query<Record<string,any>>('SELECT binding FROM ww_ai_shipping_copy_authorizations WHERE request_id=$1',[queuedRequest.id])).rows[0];
+    const ticket=issueShippingCopyTicket(grant.binding,'execute',secret).ticket;
+    const redeem=()=>handleAi(new Request('https://wildwolf-team.vercel.app/api/wild-wolf-ai?op=shipping-copy-redeem',{headers:{authorization:'Bearer '+ticket}}));
+    assert.equal((await (await redeem()).json()).dispatchAllowed,true);
+    const before={...f.calls};Object.assign(process.env,{NODE_ENV:'production',WW_AI_TYPED_COPY_DISABLED:'1'});
+    const killed=await redeem();assert.equal(killed.status,200);assert.equal((await killed.json()).dispatchAllowed,false,'Previously issued execute capabilities cannot pass dispatch revalidation after the kill switch');
     const recovered=await f.call(queuedRequest);assert.equal(recovered.response.status,200);assert.equal(recovered.body.shippingCopy.status,'queued');
     assert.equal(f.calls.gets,before.gets+1);
     for(const key of ['semantic','genericModel','printers','preflight','posts','ops'] as const)assert.equal(f.calls[key],before[key]);
@@ -225,11 +230,11 @@ test('production execution kill gate preserves queued recovery and never promote
     // Simulate a response failure and a later enabled process. Original authority
     // remains false rather than inheriting the newer process's execution setting.
     await f.db.query("UPDATE ww_ai_chat_requests SET state='failed',reply=null WHERE id=$1",[disabledRequest.id]);
-    Object.assign(process.env,{NODE_ENV:'test'});
+    Object.assign(process.env,{NODE_ENV:'test'});delete process.env.WW_AI_TYPED_COPY_DISABLED;
     const retry=await f.call(disabledRequest);assert.equal(retry.response.status,200);assert.equal(retry.body.shippingCopy,undefined);
     assert.equal(f.calls.semantic,before.semantic);assert.equal(f.calls.posts,before.posts);
     assert.equal(await f.count('ww_ai_shipping_copy_authorizations',String(disabledRequest.id)),0);
-  }finally{Object.assign(process.env,{NODE_ENV:savedEnvironment});await f.close();}
+  }finally{Object.assign(process.env,{NODE_ENV:savedEnvironment});if(savedDisable===undefined)delete process.env.WW_AI_TYPED_COPY_DISABLED;else process.env.WW_AI_TYPED_COPY_DISABLED=savedDisable;await f.close();}
 });
 test('manager intent preview is semantic-only and employees cannot use the preview endpoint',async()=>{
   const f=await fixture();
