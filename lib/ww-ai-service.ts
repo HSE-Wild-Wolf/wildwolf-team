@@ -285,7 +285,7 @@ async function modelContext(type:string,id:string,isTest:boolean) {
   return {current,openWorkOrders:orders.map((w:Record<string,unknown>)=>{
     const s=skus.find((s:{id:string})=>s.id===w.sku_id) || {};
     return {...w,sku:s.code || w.sku_id,product:s.name || null,packaging:s.container || null};
-  }),recentEvidence:observations.rows,sourceCoverage:{openWorkOrders:orders.length<50?'open_production_queue':'first_50_production_only',productCatalog:skus.length<1000?'current_read':'first_1000_only'},sourceRetrievedAt:new Date().toISOString(),inventoryPosting:'paused',actionsEnabled:[]};
+  }),recentEvidence:observations.rows,sourceCoverage:{openWorkOrders:orders.length<50?'open_production_queue':'first_50_production_only',productCatalog:skus.length<1000?'current_read':'first_1000_only'},sourceRetrievedAt:new Date().toISOString(),inventoryPosting:'not_posted_by_assistant',actionsEnabled:[]};
 }
 async function processEvidence(a:Actor,b:Record<string,unknown>) {
   const e=await evidenceRecord(b.id);
