@@ -16,7 +16,7 @@ export default async function NewAlertPage({searchParams}:{searchParams:Promise<
   if(destination==="/")return <AppShell><p role="alert">This draft link is invalid / El enlace del borrador no es válido.</p><Link href="/inventory/new">Open a blank report / Abrir un reporte vacío</Link></AppShell>;
   const user=await getCurrentUser();
   if(!user||!user.active)redirect("/login?next="+encodeURIComponent(destination));
-  const lang=raw.lang==="es"?"es":"en",id=typeof raw.aiDraft==="string"?raw.aiDraft:undefined;
+  const lang=raw.lang==="es"||(raw.lang===undefined&&user.preferredLang==="ES")?"es":"en",id=typeof raw.aiDraft==="string"?raw.aiDraft:undefined;
   let draft:SupplyReview|null=null;
   try{if(id)draft=await loadSupplyReview(id,user.id,lang);}catch{}
   if(id&&!draft)return <AppShell><p role="alert">This saved draft is unavailable. Try again, or sign in as the person who made the request / Este borrador guardado no está disponible. Reintenta o inicia sesión como la persona que hizo la solicitud.</p><a className="underline" href={destination}>{lang==="es"?"Revisar este borrador otra vez":"Check this draft again"}</a><p>Use Sign out above to change the selected person / Usa Sign out arriba para cambiar la persona seleccionada.</p></AppShell>;
@@ -29,6 +29,6 @@ export default async function NewAlertPage({searchParams}:{searchParams:Promise<
       <details><summary>{lang==="es"?"Solicitud original guardada":"Saved original request"}</summary><blockquote className="whitespace-pre-wrap break-words">{draft.originalText}</blockquote></details>
       {draft.originalText.length>2000&&<p>{lang==="es"?"El original completo se conserva arriba; no se recortó para llenar los campos.":"The full original is retained above; it was not shortened to fill these fields."}</p>}
     </section>}
-    {submission?.kind==="submitted"?<><SubmissionReceipt receipt={submission.receipt} language={lang}/><a className="underline" href={destination}>{lang==="es"?"Revisar el estado actual":"Check current status"}</a></>:submission?.kind==="unavailable"?<section role="alert"><p>{lang==="es"?"No se pudo verificar si este reporte ya fue enviado. No se creó otro reporte ni se reenvió una notificación.":"The saved submission could not be verified. No additional report was created or notification resent."}</p><a className="underline" href={destination}>{lang==="es"?"Revisar este reporte otra vez":"Check this report again"}</a></section>:<AlertForm draft={draft??undefined}/>}
+    {submission?.kind==="submitted"?<><SubmissionReceipt receipt={submission.receipt} language={lang}/><a className="underline" href={destination}>{lang==="es"?"Revisar el estado actual":"Check current status"}</a></>:submission?.kind==="unavailable"?<section role="alert"><p>{lang==="es"?"No se pudo verificar si este reporte ya fue enviado. No se creó otro reporte ni se reenvió una notificación.":"The saved submission could not be verified. No additional report was created or notification resent."}</p><a className="underline" href={destination}>{lang==="es"?"Revisar este reporte otra vez":"Check this report again"}</a></section>:<AlertForm key={draft?JSON.stringify(["supply-draft",draft.actorId,draft.id]):JSON.stringify(["supply-blank",user.id])} draft={draft??undefined} language={lang}/>}
   </AppShell>;
 }

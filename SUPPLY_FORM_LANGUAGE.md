@@ -1,0 +1,7 @@
+# Supply report interface language
+
+The existing supply form uses the draft's interface language, or the page's English/Spanish preference for a blank report. An explicit validated language in the link wins; otherwise the already selected person's existing language preference is used, with English as the default. Fixed labels, quick-pick display names, option descriptions, examples and submission progress text are localized. No profile-language setting is changed.
+
+Canonical quick-pick names, category/urgency/status/box values and required-size conditions stay unchanged. Employee-entered item names, notes, sizes, original requests and restored edits are not translated or rewritten. The same five edit fields and actor/request storage identity are preserved. The parent form key changes only with the current actor/source, preventing a reused component from saving a previous report's edits into another report. Changing display language keeps that key and the current edits. Test drafts stay disabled, and submitted/unavailable report recovery continues to suppress duplicate forms. Creation, notification, validation rules, receipt lookup and schema are unchanged.
+
+Existing server validation prose is outside this fixed-copy increment; do not claim every possible error is translated. Tests cover actual component/page output plus canonical handlers and controlled client recovery; live QA uses retained test drafts and never submits a real report. Roll back through the normal Git branches, preserving reports, sources, saved edits and uniqueness constraints.

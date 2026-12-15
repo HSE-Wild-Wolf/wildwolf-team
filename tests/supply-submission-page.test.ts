@@ -18,7 +18,9 @@ type Scenario={user?:Record<string,unknown>|null;source?:Record<string,unknown>|
 function fixture(options:Scenario={}){
  const calls={source:0,finds:[] as any[],users:0,forbidden:[] as string[]};
  const user=Object.hasOwn(options,'user')?options.user:{id:ACTOR,name:'Employee A',role:'EMPLOYEE',preferredLang:'EN',active:true};
+ const selectedActor=typeof user?.id==='string'?user.id:ACTOR;
  const source=Object.hasOwn(options,'source')?options.source:{id:ID,actor_id:ACTOR,entity_type:'general',entity_id:'warehouse',message:original,state:'complete',is_test:false};
+ const expectedSourceId=typeof source?.id==='string'?source.id:ID;
  let record:Record<string,unknown>|null=Object.hasOwn(options,'alert')?options.alert??null:{
   id:'synthetic-alert',aiChatRequestId:ID,reportedById:ACTOR,category:'SUPPLY',
   itemName:savedItem,notes:'Reviewed saved notes',urgency:'HIGH',boxSize:null,supplySize:null,
@@ -27,11 +29,11 @@ function fixture(options:Scenario={}){
  const database={
   user:{findUnique:async()=>{calls.users++;return user;}},
   $queryRaw:async(parts:TemplateStringsArray,...values:unknown[])=>{
-   calls.source++;if(options.sourceQueryError)throw Error('PRIVATE_SOURCE_FAILURE');assert.match(parts.join('?'),/actor_id=\?/);assert.deepEqual(values,[ID,ACTOR]);
+   calls.source++;if(options.sourceQueryError)throw Error('PRIVATE_SOURCE_FAILURE');assert.match(parts.join('?'),/actor_id=\?/);assert.deepEqual(values,[expectedSourceId,selectedActor]);
    return source&&source.id===values[0]&&source.actor_id===values[1]?[source]:[];
   },
   inventoryAlert:{
-   findUnique:async(args:any)=>{calls.finds.push(args);assert.equal(args.where.aiChatRequestId,ID);if(options.queryError)throw Error('PRIVATE_DATABASE_FAILURE');return record;},
+   findUnique:async(args:any)=>{calls.finds.push(args);assert.equal(args.where.aiChatRequestId,expectedSourceId);if(options.queryError)throw Error('PRIVATE_DATABASE_FAILURE');return record;},
    create:denied('alert.create'),update:denied('alert.update'),delete:denied('alert.delete')
   },task:{create:denied('task.create'),update:denied('task.update')},
   $executeRaw:denied('executeRaw'),$transaction:denied('transaction')
@@ -48,7 +50,7 @@ function fixture(options:Scenario={}){
   'next/link':({children,...props}:any)=>React.createElement('a',{'data-test-next-link':true,...props},children),
   'next/navigation':{redirect},
   'next/headers':{cookies:async()=>({get:()=>user?{value:'synthetic-session'}:undefined})},
-  'jose':{jwtVerify:async()=>({payload:{userId:ACTOR,name:'Employee A',role:'EMPLOYEE'}}),SignJWT:class{}},
+  'jose':{jwtVerify:async()=>({payload:{userId:selectedActor,name:'Employee A',role:'EMPLOYEE'}}),SignJWT:class{}},
   '@/components/app-shell':({children}:any)=>React.createElement('main',null,children),
   '@/lib/db':{db:database},'./db':{db:database},
   '@/lib/supply-review':supplyReview,'./supply-review':supplyReview,
@@ -79,9 +81,9 @@ function fixture(options:Scenario={}){
   try{
    const page=load('app/inventory/new/page.tsx').default;
    const element=await page({searchParams:Promise.resolve(params)});
-   return {html:renderToStaticMarkup(element),redirect:null};
+   return {html:renderToStaticMarkup(element),redirect:null,element};
   }catch(error){
-   if((error as any).marker===redirectMarker)return {html:'',redirect:(error as any).url as string};
+   if((error as any).marker===redirectMarker)return {html:'',redirect:(error as any).url as string,element:null};
    throw error;
   }finally{assert.deepEqual(calls.forbidden,[],'Opening page must not write, notify or access external services');}
  }
@@ -163,4 +165,43 @@ test('hostile original and saved fields are escaped by actual SSR and never inte
 test('ordinary blank report remains manual and does not look up AI source or submitted receipt',async()=>{
  const f=fixture(),html=(await f.render({})).html;assert.match(html,/<form\b/);assert.match(html,/Submit report/);
  assert.equal(f.calls.source,0);assert.equal(f.calls.finds.length,0);
+});
+test('actual blank page passes explicit Spanish to full form without looking up a saved source',async()=>{
+ const es=fixture(),spanish=(await es.render({lang:'es'})).html;
+ assert.match(spanish,/Categoría/);assert.match(spanish,/Cajas/);assert.match(spanish,/Enviar reporte/);
+ assert.doesNotMatch(spanish,/>Quick pick</);assert.equal(es.calls.source,0);assert.equal(es.calls.finds.length,0);
+ for(const params of [{lang:'en'},{}]){const english=(await fixture().render(params)).html;assert.match(english,/Category/);assert.match(english,/Submit report/);}
+});
+test('actual unsent Spanish draft keeps raw source text and canonical hidden provenance while form is translated',async()=>{
+ const message='Nos queda poca cinta.',f=fixture({alert:null,source:{id:ID,actor_id:ACTOR,entity_type:'general',entity_id:'warehouse',message,state:'complete',is_test:false}});
+ const html=(await f.render({aiDraft:ID,lang:'es'})).html;
+ assert.match(html,/Cajas/);assert.match(html,/Enviar reporte/);assert.ok(html.includes(message));
+ assert.match(html,/name="draftLanguage" value="es"/);assert.ok(html.includes('name="aiDraft" value="'+ID+'"'));
+ assert.equal(f.calls.source,1);assert.equal(f.calls.finds.length,1);
+});
+
+test('blank native Spanish preference applies only when explicit URL language is absent',async()=>{
+ const user={id:ACTOR,name:'Synthetic Spanish employee',role:'EMPLOYEE',preferredLang:'ES',active:true};
+ assert.match((await fixture({user}).render({})).html,/Enviar reporte/);
+ assert.match((await fixture({user}).render({lang:'en'})).html,/Submit report/);
+ assert.match((await fixture({user}).render({lang:'es'})).html,/Enviar reporte/);
+ const english={...user,preferredLang:'EN'};assert.match((await fixture({user:english}).render({})).html,/Submit report/);
+});
+test('actual page remount key follows actor and draft identity while language alone preserves the same key',async()=>{
+ const form=(element:any):any=>{
+  if(Array.isArray(element))return element.map(form).find(Boolean);
+  if(!React.isValidElement(element))return null;
+  if(typeof element.type==='function'&&element.type.name==='AlertForm')return element;
+  return form((element.props as any).children);
+ };
+ const a=fixture({alert:null}),en=form((await a.render({aiDraft:ID,lang:'en'})).element),es=form((await a.render({aiDraft:ID,lang:'es'})).element);
+ assert.ok(en&&es);assert.ok(en.key);assert.equal(en.key,es.key);assert.ok(en.key.includes(ACTOR));assert.ok(en.key.includes(ID));
+ const otherId='7a1db44f-9cce-4702-9381-ff6f848a1135';
+ const source={id:otherId,actor_id:ACTOR,entity_type:'general',entity_id:'warehouse',message:original,state:'complete',is_test:false};
+ const other=fixture({alert:null,source}),otherForm=form((await other.render({aiDraft:otherId,lang:'es'})).element);
+ assert.ok(otherForm);assert.notEqual(otherForm.key,en.key);
+ const blankEn=form((await fixture().render({lang:'en'})).element),blankEs=form((await fixture().render({lang:'es'})).element);
+ assert.ok(blankEn.key);assert.equal(blankEn.key,blankEs.key);assert.notEqual(blankEn.key,en.key);
+ const b={id:'employee-b',name:'Person B',role:'EMPLOYEE',preferredLang:'ES',active:true};
+ const blankB=form((await fixture({user:b}).render({})).element);assert.ok(blankB);assert.notEqual(blankB.key,blankEn.key);
 });
