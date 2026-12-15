@@ -104,12 +104,12 @@ export async function completeTaskAction(taskId: string) {
     MANAGER_ROLES.includes(user.role);
   if (!canComplete) return;
 
-  await db.task.update({
-    where: { id: taskId },
+  const completion = await db.task.updateMany({
+    where: { id: taskId, status: "OPEN" },
     data: { status: "DONE", completedAt: new Date() },
   });
 
-  await notifyUser(task.assignedById, user.id, {
+  if (completion.count === 1) await notifyUser(task.assignedById, user.id, {
     EN: {
       title: "Task completed",
       body: `${user.name} marked "${task.title}" done`,
