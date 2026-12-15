@@ -6,6 +6,7 @@ import { Pool, type PoolClient } from 'pg';
 import { ApiError, ensure, text, uuid, digest, MAX_BYTES, CHUNK_BYTES, validMedia, sortoutMeasurement, disposition, byteRange, easternDay } from './ww-ai-rules';
 import { workOrder, opsRead } from './ww-ai-source';
 import { customerOrderContext } from './ww-ai-order-context';
+import {readShippingPreflight} from './ww-ai-shipping-context';
 import { aiConfigured, analyzeEvidence, transcribe, assistEmployee } from './ww-ai-model';
 import { isInventorySession, countCandidate, proposedStatus, observedTime } from './ww-ai-counts';
 
@@ -360,7 +361,10 @@ async function assist(a:Actor,b:Record<string,unknown>) {
     else await c.query('INSERT INTO ww_ai_chat_requests(id,actor_id,entity_type,entity_id,message,is_test) VALUES($1,$2,$3,$4,$5,$6)',[b.id,a.id,type,id,message,isTest]);
     return {reply:null};
   });
-  if(claimed.reply)return json({reply:claimed.reply});
+  if(claimed.reply){
+    const audit=(await pool().query("SELECT details->'shippingPreflights' AS checks FROM ww_ai_audit WHERE action='employee_assisted' AND entity_id=$1 AND actor_id=$2 AND details->>'entityType'=$3 AND details->>'entityId'=$4 ORDER BY created_at DESC LIMIT 1",[b.id,a.id,type,id])).rows[0];
+    return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(audit?.checks)?audit.checks:[]});
+  }
   let job:string | number | undefined;
   try{
     job=await reserveModelJob(a,'assist',String(b.id));
@@ -368,12 +372,19 @@ async function assist(a:Actor,b:Record<string,unknown>) {
     const customerOrders=await customerOrderContext(message);
     const context={...baseContext,...(customerOrders?{customerOrders}:{})};
     const history=await pool().query("SELECT message,reply FROM ww_ai_chat_requests WHERE actor_id=$1 AND entity_type=$2 AND entity_id=$3 AND state='complete' AND is_test=$4 ORDER BY created_at DESC LIMIT 8",[a.id,type,id,isTest]);
-    const result=await assistEmployee(context,message,history.rows.reverse(),b.language==='es'?'es':'en',Date.now()+45000);
+    const shippingPreflights:unknown[]=[],deadline=Date.now()+45000;
+    const result=await assistEmployee(context,message,history.rows.reverse(),b.language==='es'?'es':'en',deadline,{shippingPreflight:async args=>{
+      const active=await pool().query('SELECT id FROM "User" WHERE id=$1 AND active',[a.id]);
+      ensure(active.rows.length,'actor_changed','Your profile changed. Sign in again / Tu perfil cambió. Inicia sesión otra vez.',403);
+      const snapshot=await readShippingPreflight(args,deadline);
+      await transaction(c=>audit(c,a,'shipping_preflight_read',String(b.id),{entityType:type,entityId:id,arguments:args,result:snapshot,readOnly:true}));
+      shippingPreflights.push({arguments:args,result:snapshot});return snapshot;
+    }});
     await transaction(async c=>{
       await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,result.reply]);
       await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify(result.usage || {})]);
-      await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,customerOrders});
-    });return json({reply:result.reply,inventoryPosted:false});
+      await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,customerOrders,shippingPreflights});
+    });return json({reply:result.reply,inventoryPosted:false,shippingPreflights});
   }catch(err){await pool().query("UPDATE ww_ai_chat_requests SET state='failed',updated_at=now() WHERE id=$1",[b.id]);if(job)await pool().query("UPDATE ww_ai_model_usage SET status='failed',completed_at=now() WHERE id=$1",[job]);throw err;}
 }
 function countRows(e:Record<string,any>){

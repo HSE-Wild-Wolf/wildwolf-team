@@ -11,7 +11,10 @@ export async function liveEvidenceArchive(query:Query,e:Evidence){
     c.id AS verified_request_id,c.reply,c.updated_at AS completed_at,
     (SELECT a.details->'customerOrders' FROM ww_ai_audit a WHERE a.action='employee_assisted'
       AND a.entity_id=d.request_id::text AND a.actor_id=$2 AND a.details->>'entityType'=$3 AND a.details->>'entityId'=$4
-      ORDER BY a.created_at DESC LIMIT 1) AS source_snapshot
+      ORDER BY a.created_at DESC LIMIT 1) AS source_snapshot,
+    (SELECT a.details->'shippingPreflights' FROM ww_ai_audit a WHERE a.action='employee_assisted'
+      AND a.entity_id=d.request_id::text AND a.actor_id=$2 AND a.details->>'entityType'=$3 AND a.details->>'entityId'=$4
+      ORDER BY a.created_at DESC LIMIT 1) AS shipping_preflights
     FROM ww_ai_live_delegations d LEFT JOIN ww_ai_chat_requests c ON c.id=d.request_id
       AND c.actor_id=$2 AND c.entity_type=$3 AND c.entity_id=$4 AND c.is_test=$5
       AND c.state='complete' AND c.message=d.source_text AND c.reply=d.reply
@@ -20,7 +23,7 @@ export async function liveEvidenceArchive(query:Query,e:Evidence){
   ensure(rows.length<=20,'live_limit','Conversation history requires review',503);
   const responses=rows.filter(r=>r.state==='complete'&&r.verified_request_id&&typeof r.reply==='string').map(r=>({
     delegationId:r.delegation_id,requestId:r.request_id,cutoffMs:r.cutoff_ms,sourceText:r.source_text,
-    reply:r.reply,completedAt:r.completed_at,sourceSnapshot:r.source_snapshot??null
+    reply:r.reply,completedAt:r.completed_at,sourceSnapshot:r.source_snapshot??null,shippingPreflights:r.shipping_preflights??[]
   }));
   const snapshot={
     version:LIVE_ARCHIVE_VERSION,kind:'historical_backend_responses' as const,sessionId:session.id,evidenceId:e.id,
@@ -35,7 +38,7 @@ export async function liveEvidenceArchive(query:Query,e:Evidence){
 }
 export type LiveEvidenceArchive=NonNullable<Awaited<ReturnType<typeof liveEvidenceArchive>>>;
 export function liveArchiveModelContext(archive:LiveEvidenceArchive){
-  const responses=archive.responses.slice(-4).map(({delegationId,requestId,cutoffMs,sourceText,reply,completedAt,sourceSnapshot:s})=>({delegationId,requestId,cutoffMs,sourceText,reply,completedAt,
+  const responses=archive.responses.slice(-4).map(({delegationId,requestId,cutoffMs,sourceText,reply,completedAt,sourceSnapshot:s,shippingPreflights})=>({delegationId,requestId,cutoffMs,sourceText,reply,completedAt,shippingPreflights,
     sourceQualification:s?{source:s.source,channel:s.channel,metric:s.metric,date:s.date,timeZone:s.timeZone,sourceQueriedAt:s.sourceQueriedAt,sourceCoverage:s.sourceCoverage,liveMarketplaceCompleteness:s.liveMarketplaceCompleteness,syncWatermark:s.syncWatermark}:null}));
   return {kind:archive.kind,sessionId:archive.sessionId,state:archive.state,finalization:archive.finalization,
     historyCoverage:archive.historyCoverage,heardByEmployee:archive.heardByEmployee,pendingOrUnverifiedResponses:archive.pendingOrUnverifiedResponses,

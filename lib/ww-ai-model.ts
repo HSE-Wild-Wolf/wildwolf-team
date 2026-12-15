@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { customerOrderGuidance } from './ww-ai-order-context';
+import {groundedShippingArgs,shippingPreflightTool,shippingPreflightGuidance,type ShippingPreflightArgs} from './ww-ai-shipping-context';
 import { ApiError, ensure } from './ww-ai-rules';
 import { countCandidate, countCandidateJson, inventoryProposal, type CountCatalog } from './ww-ai-counts';
 
@@ -74,12 +75,26 @@ export async function analyzeEvidence(context:unknown,original:string,images:str
   }
   return {analysis:parsed.data,usage:result.usage};
 }
-export async function assistEmployee(context:unknown,message:string,history:Array<{message:string;reply:string}>,language:string,deadline:number) {
-  const result=await request('responses',{
+export async function assistEmployee(context:unknown,message:string,history:Array<{message:string;reply:string}>,language:string,deadline:number,tools?:{shippingPreflight:(args:ShippingPreflightArgs)=>Promise<unknown>}) {
+  const input=[{role:'user',content:[{type:'input_text',text:JSON.stringify({verifiedOperationalContext:context})}]},
+    ...history.slice(-8).flatMap(h=>[{role:'user',content:h.message},{role:'assistant',content:h.reply}]),{role:'user',content:message}];
+  const base={
     model:process.env.WW_AI_ASSIST_MODEL || 'gpt-6.3-astra',reasoning:{effort:'medium'},store:false,max_output_tokens:3500,
-    instructions:guidance+customerOrderGuidance+' Reply in '+(language==='es'?'Spanish':'English')+'. You may link to the existing Ops work-order controls, https://label-queue.vercel.app/ for print-queue review, or https://ww-pack-check.vercel.app/ for the existing packing workflow. For low supplies, link to https://wildwolf-team.vercel.app/inventory/new to open the existing supply report; for existing supply alerts, link to https://wildwolf-team.vercel.app/inventory . Use these exact canonical URLs when relevant. These links open existing workflows only: no alert has been submitted, manager notified, label bought or print sent by this conversation. Do not claim those links show a specific label, station, stock level or alert unless supplied evidence verifies it.',
-    input:[{role:'user',content:[{type:'input_text',text:JSON.stringify({verifiedOperationalContext:context})}]},
-      ...history.slice(-8).flatMap(h=>[{role:'user',content:h.message},{role:'assistant',content:h.reply}]),{role:'user',content:message}]
-  },deadline);
-  return {reply:output(result),usage:result.usage};
+    instructions:guidance+customerOrderGuidance+(tools?shippingPreflightGuidance:'')+' Reply in '+(language==='es'?'Spanish':'English')+'. You may link to the existing Ops work-order controls, https://label-queue.vercel.app/ for print-queue review, or https://ww-pack-check.vercel.app/ for the existing packing workflow. For low supplies, link to https://wildwolf-team.vercel.app/inventory/new to open the existing supply report; for existing supply alerts, link to https://wildwolf-team.vercel.app/inventory . Use these exact canonical URLs when relevant. These links open existing workflows only: no alert has been submitted, manager notified, label bought or print sent by this conversation. Do not claim those links show a specific label, station, stock level or alert unless supplied evidence verifies it.',
+    ...(tools?{tools:[shippingPreflightTool],parallel_tool_calls:false}:{}),input
+  };
+  const result=await request('responses',base,deadline);
+  const calls=(result.output || []).filter((item:{type:string})=>item.type==='function_call');
+  if(!calls.length)return {reply:output(result),usage:result.usage};
+  ensure(result.status==='completed'&&!!tools&&calls.length===1,'ai_tool_limit','The lookup needs another try. No print was sent.',503);
+  const call=calls[0];
+  ensure(call.status==='completed'&&call.name===shippingPreflightTool.name&&typeof call.call_id==='string'&&call.call_id.length>0&&call.call_id.length<=200&&typeof call.arguments==='string'&&call.arguments.length<=3000,'ai_tool_invalid','The lookup needs an exact supported reference. No print was sent.',503);
+  let raw:unknown;try{raw=JSON.parse(call.arguments);}catch{throw new ApiError(503,'ai_tool_invalid','The lookup needs an exact supported reference. No print was sent.');}
+  const args=groundedShippingArgs(raw,[message,...history.map(h=>h.message)].join('\n'));
+  const snapshot=await tools!.shippingPreflight(args);
+  // Stateless Responses replay preserves all output items, including encrypted
+  // reasoning and assistant phases; these items stay in memory, never in audit.
+  const final=await request('responses',{...base,tool_choice:'none',input:[...input,...result.output,{type:'function_call_output',call_id:call.call_id,output:JSON.stringify(snapshot)}]},deadline);
+  ensure(!(final.output || []).some((item:{type:string})=>item.type==='function_call'),'ai_tool_limit','The lookup limit was reached. No print was sent.',503);
+  return {reply:output(final),usage:{steps:[result.usage || {},final.usage || {}]}};
 }
