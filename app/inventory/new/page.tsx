@@ -16,7 +16,7 @@ export default async function NewAlertPage({searchParams}:{searchParams:Promise<
   if(!user)redirect("/login?next="+encodeURIComponent(destination));
   const lang=raw.lang==="es"?"es":"en",id=typeof raw.aiDraft==="string"?raw.aiDraft:undefined;
   const draft=id?await loadSupplyReview(id,user.id,lang):null;
-  if(id&&!draft)return <AppShell><p role="alert">This draft is unavailable for the selected person. Choose the person who made the request / Este borrador no está disponible para la persona seleccionada. Elige a quien hizo la solicitud.</p><Link href="/login">Switch person / Cambiar de persona</Link></AppShell>;
+  if(id&&!draft)return <AppShell><p role="alert">This draft is unavailable for the selected person. Choose the person who made the request / Este borrador no está disponible para la persona seleccionada. Elige a quien hizo la solicitud.</p><p>Use Sign out above, then select the person who made the request / Usa Sign out arriba y luego elige a quien hizo la solicitud.</p><Link href="/">Return to dashboard / Volver al inicio</Link></AppShell>;
   const existing=draft?await db.inventoryAlert.findUnique({where:{aiChatRequestId:draft.id},select:{id:true}}):null;
   return <AppShell>
     <h1 className="text-xl font-bold text-black mb-6">{lang==="es"?"Reportar un suministro bajo":"Report a low item"}</h1>
