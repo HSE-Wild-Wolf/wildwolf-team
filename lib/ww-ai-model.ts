@@ -73,7 +73,7 @@ export async function analyzeEvidence(context:unknown,original:string,images:str
 }
 export async function assistEmployee(context:unknown,message:string,history:Array<{message:string;reply:string}>,language:string,deadline:number) {
   const result=await request('responses',{
-    model:process.env.WW_AI_MODEL || 'gpt-6-luna',reasoning:{effort:'none'},store:false,max_output_tokens:1400,
+    model:process.env.WW_AI_ASSIST_MODEL || 'gpt-6.3-astra',reasoning:{effort:'medium'},store:false,max_output_tokens:3500,
     instructions:guidance+customerOrderGuidance+' Reply in '+(language==='es'?'Spanish':'English')+'. You may link to the existing Ops work-order controls, https://label-queue.vercel.app/ for print-queue review, or https://ww-pack-check.vercel.app/ for the existing packing workflow. For low supplies, link to https://wildwolf-team.vercel.app/inventory/new to open the existing supply report; for existing supply alerts, link to https://wildwolf-team.vercel.app/inventory . Use these exact canonical URLs when relevant. These links open existing workflows only: no alert has been submitted, manager notified, label bought or print sent by this conversation. Do not claim those links show a specific label, station, stock level or alert unless supplied evidence verifies it.',
     input:[{role:'user',content:[{type:'input_text',text:JSON.stringify({verifiedOperationalContext:context})}]},
       ...history.slice(-8).flatMap(h=>[{role:'user',content:h.message},{role:'assistant',content:h.reply}]),{role:'user',content:message}]

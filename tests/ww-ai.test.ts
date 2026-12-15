@@ -56,7 +56,7 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
       if(String(input).endsWith('audio/transcriptions')){asrCalls++;return failAsr?Response.json({error:{code:'credit_balance_exhausted'}},{status:429}):Response.json({text:'Terminamos two hundred bags. Separamos about three kilos.'});}
       analysisCalls++;if(failAnalysis)return Response.json({error:{code:'insufficient_quota'}},{status:429});
       const payload=JSON.parse(String(init?.body));assert.equal(payload.store,false);
-      if(!payload.text){const context=JSON.parse(payload.input[0].content[0].text).verifiedOperationalContext;suppliedCustomerOrders=context.customerOrders || null;if(suppliedCustomerOrders)assert.match(payload.instructions,/MUST NOT be summed/);}
+      if(!payload.text){assert.equal(payload.model,process.env.WW_AI_ASSIST_MODEL || 'gpt-6.3-astra');assert.equal(payload.reasoning.effort,'medium');assert.equal(payload.max_output_tokens,3500);const context=JSON.parse(payload.input[0].content[0].text).verifiedOperationalContext;suppliedCustomerOrders=context.customerOrders || null;if(suppliedCustomerOrders)assert.match(payload.instructions,/MUST NOT be summed/);}
       if(payload.text?.format?.name!=='wild_wolf_management_english')assert.match(payload.instructions,/NO inventory-writing/);
       return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:payload.text?.format?.name==='wild_wolf_management_english'?JSON.stringify({managementTranslation:'We finished two hundred bags. We sorted out about three kilograms.',summary:'Test observation in English.'}):payload.text?JSON.stringify(interpretation):'Check the existing print queue; no print was submitted.'}]}]});
     }
