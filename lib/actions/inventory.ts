@@ -7,6 +7,7 @@ import { db } from "@/lib/db";
 import { requireUser, requireRole, MANAGER_ROLES } from "@/lib/auth";
 import { BOX_SIZES, BOXES_ITEM_NAME, SIZED_SUPPLY_ITEMS } from "@/lib/inventory";
 import { notifyManagers } from "@/lib/push";
+import {loadSupplyReview} from "@/lib/supply-review-source";
 import type { BoxSize } from "@/lib/generated/prisma/enums";
 
 const CATEGORY_LABEL = {
@@ -65,6 +66,10 @@ export async function createAlertAction(
 ): Promise<AlertFormState> {
   const user = await requireUser();
 
+  const draftId=String(formData.get("aiDraft")??"");
+  const sourceDraft=draftId?await loadSupplyReview(draftId,user.id,formData.get("draftLanguage")==="es"?"es":"en"):null;
+  if(draftId&&!sourceDraft)return {error:"Draft unavailable for this person / Borrador no disponible para esta persona."};
+  if(sourceDraft?.isTest)return {error:"Test drafts cannot create real reports / Los borradores de prueba no pueden crear reportes reales."};
   const parsed = alertSchema.safeParse({
     category: formData.get("category"),
     itemName: formData.get("itemName"),
@@ -82,9 +87,12 @@ export async function createAlertAction(
   }
 
   const { category, itemName, notes } = parsed.data;
+  if(sourceDraft&&category!=="SUPPLY")return {error:"Use warehouse supply for this draft / Usa suministros para este borrador."};
+  if(sourceDraft&&await db.inventoryAlert.findUnique({where:{aiChatRequestId:sourceDraft.id},select:{id:true}}))redirect("/inventory");
 
-  await db.inventoryAlert.create({
+  try { await db.inventoryAlert.create({
     data: {
+      aiChatRequestId:sourceDraft?.id,
       category,
       itemName,
       notes,
@@ -100,7 +108,10 @@ export async function createAlertAction(
       rawMaterialStatus: category === "RAW_MATERIAL" ? parsed.data.rawMaterialStatus : undefined,
       quantity: category === "RAW_MATERIAL" ? parsed.data.quantity : undefined,
     },
-  });
+  }); } catch(error) {
+    if(sourceDraft&&error&&typeof error==="object"&&"code" in error&&error.code==="P2002"&&await db.inventoryAlert.findUnique({where:{aiChatRequestId:sourceDraft.id},select:{id:true}}))redirect("/inventory");
+    throw error;
+  }
 
   await notifyManagers(user.id, {
     EN: {

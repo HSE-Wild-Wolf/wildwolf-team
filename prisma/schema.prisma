@@ -203,6 +203,7 @@ enum BoxSize {
 }
 
 model InventoryAlert {
+  aiChatRequestId   String?            @unique @db.Uuid
   id                String             @id @default(cuid())
   category          InventoryCategory
   itemName          String

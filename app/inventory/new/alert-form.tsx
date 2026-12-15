@@ -1,6 +1,7 @@
 "use client";
 
-import { useActionState, useState } from "react";
+import { useActionState, useState, useEffect } from "react";
+import type {SupplyReview} from "@/lib/supply-review";
 import { createAlertAction, type AlertFormState } from "@/lib/actions/inventory";
 import { COMMON_SUPPLIES } from "@/lib/constants";
 import { BOX_SIZES, BOXES_ITEM_NAME, SIZED_SUPPLY_ITEMS } from "@/lib/inventory";
@@ -16,16 +17,26 @@ const CATEGORIES = [
 const fieldClass =
   "w-full rounded-lg bg-neutral-900 border border-neutral-700 text-black px-3 py-2.5 focus:outline-none focus:ring-2 focus:ring-orange-500";
 
-export default function AlertForm() {
+export default function AlertForm({draft}:{draft?:SupplyReview}) {
   const [state, formAction, pending] = useActionState(createAlertAction, initialState);
   const [category, setCategory] = useState("SUPPLY");
-  const [itemName, setItemName] = useState("");
+  const [itemName, setItemName] = useState(draft?.itemName??"");
+  const [notes,setNotes]=useState(draft?.notes??"");
+  const [urgency,setUrgency]=useState(draft?"":"MEDIUM");
+  const [boxSize,setBoxSize]=useState("");
+  const [supplySize,setSupplySize]=useState("");
+  const text=(en:string,es:string)=>draft?.interfaceLanguage==="es"?es:en;
+  const [restored,setRestored]=useState(false);
+  const editKey=draft?"ww-supply-draft:"+draft.actorId+":"+draft.id:null;
+  useEffect(()=>{if(editKey){try{const saved=JSON.parse(localStorage.getItem(editKey)||"null");if(saved){if(typeof saved.itemName==="string"&&saved.itemName.length<=200)setItemName(saved.itemName);if(typeof saved.notes==="string"&&saved.notes.length<=2000)setNotes(saved.notes);if(["","LOW","MEDIUM","HIGH"].includes(saved.urgency))setUrgency(saved.urgency);if(BOX_SIZES.some(s=>s.value===saved.boxSize))setBoxSize(saved.boxSize);if(typeof saved.supplySize==="string"&&saved.supplySize.length<=100)setSupplySize(saved.supplySize);}}catch{}}setRestored(true);},[editKey]);
+  useEffect(()=>{if(editKey&&restored){try{localStorage.setItem(editKey,JSON.stringify({itemName,notes,urgency,boxSize,supplySize}));}catch{}}},[editKey,restored,itemName,notes,urgency,boxSize,supplySize]);
 
   const needsBoxSize = category === "SUPPLY" && itemName === BOXES_ITEM_NAME;
   const needsSupplySize = category === "SUPPLY" && SIZED_SUPPLY_ITEMS.includes(itemName);
 
   return (
     <form action={formAction} className="space-y-5 max-w-xl">
+      {draft&&<><input type="hidden" name="aiDraft" value={draft.id}/><input type="hidden" name="draftLanguage" value={draft.interfaceLanguage}/></>}
       <div>
         <label className="block text-sm font-medium text-neutral-300 mb-2">Category</label>
         <div className="grid grid-cols-1 gap-2">
@@ -41,6 +52,7 @@ export default function AlertForm() {
               <input
                 type="radio"
                 name="category"
+                disabled={!!draft&&c.value!=="SUPPLY"}
                 value={c.value}
                 checked={category === c.value}
                 onChange={() => {
@@ -78,7 +90,7 @@ export default function AlertForm() {
       )}
 
       <div>
-        <label className="block text-sm font-medium text-neutral-300 mb-2">Item name</label>
+        <label className="block text-sm font-medium text-neutral-300 mb-2">{text("Item name","Suministro")}</label>
         <input
           type="text"
           name="itemName"
@@ -142,7 +154,7 @@ export default function AlertForm() {
       {needsBoxSize && (
         <div>
           <label className="block text-sm font-medium text-neutral-300 mb-2">Box size</label>
-          <select name="boxSize" defaultValue="" required className={fieldClass}>
+          <select name="boxSize" value={boxSize} onChange={e=>setBoxSize(e.target.value)} required className={fieldClass}>
             <option value="" disabled>
               Select a size
             </option>
@@ -161,6 +173,8 @@ export default function AlertForm() {
           <input
             type="text"
             name="supplySize"
+            value={supplySize}
+            onChange={e=>setSupplySize(e.target.value)}
             required
             placeholder="e.g. 12x16, 5 gallon"
             className={fieldClass}
@@ -170,8 +184,9 @@ export default function AlertForm() {
 
       {category === "SUPPLY" && (
         <div>
-          <label className="block text-sm font-medium text-neutral-300 mb-2">Urgency</label>
-          <select name="urgency" defaultValue="MEDIUM" required className={fieldClass}>
+          <label className="block text-sm font-medium text-neutral-300 mb-2">{text("Urgency","Urgencia")}</label>
+          <select name="urgency" value={urgency} onChange={e=>setUrgency(e.target.value)} required className={fieldClass}>
+            <option value="" disabled>{draft?.interfaceLanguage==="es"?"Elige la urgencia":"Choose urgency"}</option>
             <option value="LOW">Low — worth noting</option>
             <option value="MEDIUM">Medium — order soon</option>
             <option value="HIGH">High — need it now</option>
@@ -181,7 +196,7 @@ export default function AlertForm() {
 
       <div>
         <label className="block text-sm font-medium text-neutral-300 mb-2">
-          Notes
+          {text("Notes","Notas")}
           {category === "RAW_MATERIAL" && (
             <span className="text-amber-400 font-normal"> (important — where it&apos;s stored, supplier, etc.)</span>
           )}
@@ -189,6 +204,8 @@ export default function AlertForm() {
         </label>
         <textarea
           name="notes"
+          value={notes}
+          onChange={e=>setNotes(e.target.value)}
           rows={3}
           placeholder="How much is left, where it's stored, preferred supplier, etc."
           className={fieldClass}
@@ -203,10 +220,10 @@ export default function AlertForm() {
 
       <button
         type="submit"
-        disabled={pending}
+        disabled={pending||!!draft?.isTest}
         className="rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-60 text-white font-semibold px-5 py-2.5 transition-colors"
       >
-        {pending ? "Submitting…" : "Submit report"}
+        {pending ? text("Submitting…","Enviando…") : text("Submit report","Enviar reporte")}
       </button>
     </form>
   );
