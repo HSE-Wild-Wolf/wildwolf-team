@@ -1,15 +1,15 @@
 import Link from "next/link";
 import Image from "next/image";
 import { db } from "@/lib/db";
-import { getSession } from "@/lib/auth";
+import { getCurrentUser } from "@/lib/auth";
 import { redirect } from "next/navigation";
 import LoginForm from "./login-form";
 import { loginDestination } from "@/lib/login-destination";
 
 export default async function LoginPage({searchParams}:{searchParams:Promise<{next?:string|string[]}>}) {
   const returnTo = loginDestination((await searchParams).next);
-  const session = await getSession();
-  if (session) redirect(returnTo);
+  const currentUser = await getCurrentUser();
+  if (currentUser) redirect(returnTo);
 
   const rawUsers = await db.user.findMany({
     where: { active: true },
