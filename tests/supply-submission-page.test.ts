@@ -43,7 +43,7 @@ function fixture(options:Scenario={}){
  const cache=new Map<string,any>();
  const allowed=new Set([
   'app/inventory/new/page.tsx','app/inventory/new/submission-receipt.tsx','app/inventory/new/alert-form.tsx',
-  'lib/generated/prisma/enums.ts','lib/auth.ts','lib/supply-review-source.ts','lib/supply-submission-receipt.ts','lib/inventory.ts','lib/constants.ts','lib/format.ts'
+  'lib/inventory-alert-errors.ts','lib/generated/prisma/enums.ts','lib/auth.ts','lib/supply-review-source.ts','lib/supply-submission-receipt.ts','lib/inventory.ts','lib/constants.ts','lib/format.ts'
  ]);
  const mocks:Record<string,unknown>={
   'react':React,'react/jsx-runtime':realRequire('react/jsx-runtime'),'server-only':{},

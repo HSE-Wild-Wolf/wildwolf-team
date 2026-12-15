@@ -2,6 +2,7 @@
 
 import { useActionState, useState, useEffect } from "react";
 import type {SupplyReview} from "@/lib/supply-review";
+import {alertFormErrorText} from "@/lib/inventory-alert-errors";
 import { createAlertAction, type AlertFormState } from "@/lib/actions/inventory";
 import { COMMON_SUPPLIES } from "@/lib/constants";
 import { BOX_SIZES, BOXES_ITEM_NAME, SIZED_SUPPLY_ITEMS } from "@/lib/inventory";
@@ -49,6 +50,7 @@ export default function AlertForm({draft,language="en"}:{draft?:SupplyReview;lan
   const [supplySize,setSupplySize]=useState("");
   const interfaceLanguage=draft?.interfaceLanguage??language;
   const text=(en:string,es:string)=>interfaceLanguage==="es"?es:en;
+  const errorText=state.errorCode===undefined?state.error:alertFormErrorText(state.errorCode,interfaceLanguage);
   const [restored,setRestored]=useState(false);
   const editKey=draft?"ww-supply-draft:"+draft.actorId+":"+draft.id:null;
   useEffect(()=>{if(editKey){try{const saved=JSON.parse(localStorage.getItem(editKey)||"null");if(saved){if(typeof saved.itemName==="string"&&saved.itemName.length<=200)setItemName(saved.itemName);if(typeof saved.notes==="string"&&saved.notes.length<=2000)setNotes(saved.notes);if(["","LOW","MEDIUM","HIGH"].includes(saved.urgency))setUrgency(saved.urgency);if(BOX_SIZES.some(s=>s.value===saved.boxSize))setBoxSize(saved.boxSize);if(typeof saved.supplySize==="string"&&saved.supplySize.length<=100)setSupplySize(saved.supplySize);}}catch{}}setRestored(true);},[editKey]);
@@ -235,9 +237,9 @@ export default function AlertForm({draft,language="en"}:{draft?:SupplyReview;lan
         />
       </div>
 
-      {state.error && (
+      {errorText && (
         <p className="text-sm text-red-400 bg-red-950/40 border border-red-900 rounded-lg px-3 py-2">
-          {state.error}
+          {errorText}
         </p>
       )}
 

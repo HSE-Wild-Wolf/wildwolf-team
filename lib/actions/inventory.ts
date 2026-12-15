@@ -8,6 +8,7 @@ import { requireUser, requireRole, MANAGER_ROLES } from "@/lib/auth";
 import { BOX_SIZES, BOXES_ITEM_NAME, SIZED_SUPPLY_ITEMS } from "@/lib/inventory";
 import { notifyManagers } from "@/lib/push";
 import {loadSupplyReview} from "@/lib/supply-review-source";
+import {classifyAlertIssue,type AlertFormErrorCode} from "@/lib/inventory-alert-errors";
 import type { BoxSize } from "@/lib/generated/prisma/enums";
 
 const CATEGORY_LABEL = {
@@ -31,34 +32,35 @@ const alertSchema = z
   })
   .superRefine((data, ctx) => {
     if (data.category === "FINISHED_GOOD" && !data.stockLevel) {
-      ctx.addIssue({ code: "custom", message: "Select a stock level.", path: ["stockLevel"] });
+      ctx.addIssue({ code: "custom", message: "Select a stock level.", path: ["stockLevel"], params: {alertErrorCode: "STOCK_LEVEL_REQUIRED"} });
     }
     if (data.category === "RAW_MATERIAL") {
       if (!data.rawMaterialStatus) {
-        ctx.addIssue({ code: "custom", message: "Select out or low.", path: ["rawMaterialStatus"] });
+        ctx.addIssue({ code: "custom", message: "Select out or low.", path: ["rawMaterialStatus"], params: {alertErrorCode: "RAW_STATUS_REQUIRED"} });
       }
       if (!data.quantity?.trim()) {
         ctx.addIssue({
           code: "custom",
           message: "Enter the amount left (bags, boxes, pallets, or weight).",
           path: ["quantity"],
+          params: {alertErrorCode: "RAW_QUANTITY_REQUIRED"},
         });
       }
     }
     if (data.category === "SUPPLY") {
       if (!data.urgency) {
-        ctx.addIssue({ code: "custom", message: "Select urgency.", path: ["urgency"] });
+        ctx.addIssue({ code: "custom", message: "Select urgency.", path: ["urgency"], params: {alertErrorCode: "URGENCY_REQUIRED"} });
       }
       if (data.itemName === BOXES_ITEM_NAME && !data.boxSize) {
-        ctx.addIssue({ code: "custom", message: "Select a box size.", path: ["boxSize"] });
+        ctx.addIssue({ code: "custom", message: "Select a box size.", path: ["boxSize"], params: {alertErrorCode: "BOX_SIZE_REQUIRED"} });
       }
       if (SIZED_SUPPLY_ITEMS.includes(data.itemName) && !data.supplySize?.trim()) {
-        ctx.addIssue({ code: "custom", message: "Enter a size.", path: ["supplySize"] });
+        ctx.addIssue({ code: "custom", message: "Enter a size.", path: ["supplySize"], params: {alertErrorCode: "SUPPLY_SIZE_REQUIRED"} });
       }
     }
   });
 
-export type AlertFormState = { error?: string };
+export type AlertFormState = { error?: string; errorCode?: AlertFormErrorCode };
 
 export async function createAlertAction(
   _prevState: AlertFormState,
@@ -68,8 +70,8 @@ export async function createAlertAction(
 
   const draftId=String(formData.get("aiDraft")??"");
   const sourceDraft=draftId?await loadSupplyReview(draftId,user.id,formData.get("draftLanguage")==="es"?"es":"en"):null;
-  if(draftId&&!sourceDraft)return {error:"Draft unavailable for this person / Borrador no disponible para esta persona."};
-  if(sourceDraft?.isTest)return {error:"Test drafts cannot create real reports / Los borradores de prueba no pueden crear reportes reales."};
+  if(draftId&&!sourceDraft)return {error:"Draft unavailable for this person / Borrador no disponible para esta persona.",errorCode:"DRAFT_UNAVAILABLE"};
+  if(sourceDraft?.isTest)return {error:"Test drafts cannot create real reports / Los borradores de prueba no pueden crear reportes reales.",errorCode:"TEST_DRAFT_BLOCKED"};
   const parsed = alertSchema.safeParse({
     category: formData.get("category"),
     itemName: formData.get("itemName"),
@@ -83,11 +85,11 @@ export async function createAlertAction(
   });
 
   if (!parsed.success) {
-    return { error: parsed.error.issues[0]?.message ?? "Invalid input." };
+    return { error: parsed.error.issues[0]?.message ?? "Invalid input.", errorCode: classifyAlertIssue(parsed.error.issues[0]) };
   }
 
   const { category, itemName, notes } = parsed.data;
-  if(sourceDraft&&category!=="SUPPLY")return {error:"Use warehouse supply for this draft / Usa suministros para este borrador."};
+  if(sourceDraft&&category!=="SUPPLY")return {error:"Use warehouse supply for this draft / Usa suministros para este borrador.",errorCode:"DRAFT_SUPPLY_ONLY"};
   if(sourceDraft&&await db.inventoryAlert.findUnique({where:{aiChatRequestId:sourceDraft.id},select:{id:true}}))redirect("/inventory");
 
   try { await db.inventoryAlert.create({

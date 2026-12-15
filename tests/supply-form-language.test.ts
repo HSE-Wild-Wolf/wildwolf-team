@@ -5,6 +5,7 @@ import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
 import React from 'react';
+import * as alertErrors from '../lib/inventory-alert-errors';
 import {renderToStaticMarkup} from 'react-dom/server';
 import {COMMON_SUPPLIES} from '../lib/constants';
 import {BOX_SIZES,BOXES_ITEM_NAME,SIZED_SUPPLY_ITEMS} from '../lib/inventory';
@@ -19,7 +20,7 @@ function compile(react:unknown,localStorage?:unknown){
  const action=()=>{actions++;throw Error('No real submission permitted');};
  const mocks:Record<string,unknown>={
   react,'react/jsx-runtime':requireReal('react/jsx-runtime'),
-  '@/lib/actions/inventory':{createAlertAction:action},
+  '@/lib/actions/inventory':{createAlertAction:action},'@/lib/inventory-alert-errors':alertErrors,
   '@/lib/constants':{COMMON_SUPPLIES},'@/lib/inventory':{BOX_SIZES,BOXES_ITEM_NAME,SIZED_SUPPLY_ITEMS}
  };
  const compiled=ts.transpileModule(readFileSync(filename,'utf8'),{fileName:filename,compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,jsx:ts.JsxEmit.ReactJSX,esModuleInterop:true}}).outputText;
@@ -37,11 +38,11 @@ const text=(tree:any):string=>Array.isArray(tree)?tree.map(text).join(''):React.
 // Documented hook fixture: executes actual component useState/useEffect callbacks,
 // event handlers and dependency comparisons, preserving React's effect commit order.
 // It does not simulate browser reconciliation, DOM validity or real localStorage.
-function hooks(props:Props={},options:{stored?:Map<string,string>;readFails?:boolean;writeFails?:boolean;pending?:boolean;error?:string}={}){
+function hooks(props:Props={},options:{stored?:Map<string,string>;readFails?:boolean;writeFails?:boolean;pending?:boolean;error?:string;errorCode?:unknown}={}){
  const stored=options.stored??new Map<string,string>(),events:Array<{op:string;key:string;value?:string}>=[],slots:any[]=[],effects=new Map<number,unknown[]>();let cursor=0,dirty=false,queue:Array<()=>void>=[],current=props,tree:any;
  const localStorage={getItem(key:string){events.push({op:'read',key});if(options.readFails)throw Error('Storage unavailable');return stored.get(key)??null;},setItem(key:string,value:string){events.push({op:'write',key,value});if(options.writeFails)throw Error('Quota');stored.set(key,value);}};
  const api={
-  useActionState:(_action:unknown,initial:unknown)=>{cursor++;return [options.error?{error:options.error}:initial,()=>assert.fail('No submission'),options.pending??false];},
+  useActionState:(_action:unknown,initial:unknown)=>{cursor++;return [options.error!==undefined||options.errorCode!==undefined?{...(options.error!==undefined?{error:options.error}:{}),...(Object.hasOwn(options,'errorCode')?{errorCode:options.errorCode}:{})}:initial,()=>assert.fail('No submission'),options.pending??false];},
   useState:(initial:unknown)=>{const index=cursor++;if(!Object.hasOwn(slots,index))slots[index]=typeof initial==='function'?(initial as ()=>unknown)():initial;return [slots[index],(value:unknown)=>{const next=typeof value==='function'?(value as (v:unknown)=>unknown)(slots[index]):value;if(!Object.is(slots[index],next)){slots[index]=next;dirty=true;}}];},
   useEffect:(callback:()=>void,deps:unknown[])=>{const index=cursor++,prior=effects.get(index);if(!prior||prior.length!==deps.length||prior.some((value,n)=>!Object.is(value,deps[n]))){effects.set(index,[...deps]);queue.push(callback);}}
  };
@@ -175,4 +176,28 @@ test('actual parent keys drive fresh source/actor state while language-only reco
  }
  const blankA=await actualPageForm('person-a',undefined,'es'),blankB=await actualPageForm('person-b',undefined,'es');
  assert.ok(blankA.key);assert.notEqual(blankA.key,blankB.key);
+});
+test('actual form renders fixed EN/ES known-code guidance and code-only errors using current interface preference',()=>{
+ for(const [code,en,es]of [
+  ['ITEM_NAME_REQUIRED','Item name is required.','Escribe el nombre del artículo.'],
+  ['BOX_SIZE_REQUIRED','Select a box size.','Selecciona un tamaño de caja.'],
+  ['DRAFT_UNAVAILABLE','Draft unavailable for this person.','Borrador no disponible para esta persona.']
+ ]){
+  for(const language of ['en','es'] as const){
+   const f=hooks({language},{errorCode:code,error:'PRIVATE raw exception details'});
+   const html=f.html();assert.ok(html.includes(language==='es'?es:en));assert.doesNotMatch(html,/PRIVATE raw/);
+  }
+ }
+ const codeOnly=hooks({language:'es'},{errorCode:'URGENCY_REQUIRED'});assert.match(codeOnly.html(),/Selecciona la urgencia/);
+ const preferred=hooks({language:'en',draft:draft()},{errorCode:'BOX_SIZE_REQUIRED'});assert.match(preferred.html(),/Selecciona un tamaño de caja/);
+});
+test('unknown or malformed codes render generic guidance with no message guessing, while legacy errors remain escaped verbatim',()=>{
+ for(const errorCode of ['NOT_A_REAL_CODE','box_size_required','__proto__',null,{},42]){
+  const f=hooks({language:'es'},{errorCode,error:'Select a box size. PRIVATE failure'}),html=f.html();
+  assert.match(html,/Revisa los campos del reporte/);assert.doesNotMatch(html,/Select a box size|PRIVATE failure/);
+ }
+ const legacy='Select a box size. <script>legacy()</script>';
+ const f=hooks({language:'es'},{error:legacy}),html=f.html();assert.ok(html.includes('Select a box size.'));
+ assert.ok(html.includes('&lt;script&gt;legacy()&lt;/script&gt;'));assert.doesNotMatch(html,/<script>legacy\(\)/);assert.doesNotMatch(html,/Selecciona un tamaño/);
+ const empty=hooks({language:'es'});assert.doesNotMatch(empty.html(),/Revisa los campos del reporte/);
 });
