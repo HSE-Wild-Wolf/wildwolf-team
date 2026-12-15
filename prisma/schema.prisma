@@ -95,6 +95,7 @@ model Task {
   status       TaskStatus  @default(OPEN)
   completedAt  DateTime?
   createdAt    DateTime    @default(now())
+  aiChatRequestId String? @unique @db.Uuid
 
   @@index([status])
   @@index([assignedToId])
