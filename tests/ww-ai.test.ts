@@ -40,15 +40,23 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
   const adapter={query,connect:async()=>({query,release(){}})};
   installAiTestPool(adapter as unknown as Pool);
   const sourceCalls:string[]=[];
-  let asrCalls=0,analysisCalls=0,failAnalysis=true,failAsr=false;
+  let asrCalls=0,analysisCalls=0,failAnalysis=true,failAsr=false,orderCountReads=0,failOrderCount=false;
+  let suppliedCustomerOrders:any=null;
   const interpretation={language:'mixed',managementTranslation:'Two hundred bags; about three kilograms sorted out.',summary:'Test observation',employeeReply:'Guardado para revisión.',quantities:[{value:3,unit:'kg',sourceText:'about three kilos',kind:'sorted_weight',approximate:true,requiresConfirmation:true}],sortoutReasons:['too thin'],qualityConcerns:[],positiveFeedback:[],safetyConcern:false};
   const originalFetch=globalThis.fetch;
   globalThis.fetch=async(input,init)=>{
+    if(String(input).startsWith('https://ww-pack-check.vercel.app/api/order-counts?')){
+      orderCountReads++;assert.equal(init?.method,'GET');assert.equal(init?.cache,'no-store');
+      if(failOrderCount)return Response.json({error:'unavailable'},{status:503});
+      const date=new URL(String(input)).searchParams.get('date');
+      return Response.json({available:true,source:'Wild Wolf synced TikTok customer orders',channel:'TikTok',metric:'distinct_orders_created',date,timeZone:'America/New_York',skuId:null,sourceQueriedAt:new Date().toISOString(),retrievedAt:new Date().toISOString(),sourceCoverage:'complete_for_synced_database_day',liveMarketplaceCompleteness:'unknown',syncWatermark:null,latestOrderUpdateAt:null,counts:{allOrders:0,notCancelledOrders:0,cancelledOrders:0,unknownStatusOrders:0},statuses:[],products:[],productsTruncated:false,productCount:0,units:null,unitsNote:'Not units'});
+    }
     if(String(input).startsWith('https://api.openai.com/')){
       assert.equal(init?.method,'POST');
       if(String(input).endsWith('audio/transcriptions')){asrCalls++;return failAsr?Response.json({error:{code:'credit_balance_exhausted'}},{status:429}):Response.json({text:'Terminamos two hundred bags. Separamos about three kilos.'});}
       analysisCalls++;if(failAnalysis)return Response.json({error:{code:'insufficient_quota'}},{status:429});
       const payload=JSON.parse(String(init?.body));assert.equal(payload.store,false);
+      if(!payload.text){const context=JSON.parse(payload.input[0].content[0].text).verifiedOperationalContext;suppliedCustomerOrders=context.customerOrders || null;if(suppliedCustomerOrders)assert.match(payload.instructions,/MUST NOT be summed/);}
       if(payload.text?.format?.name!=='wild_wolf_management_english')assert.match(payload.instructions,/NO inventory-writing/);
       return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:payload.text?.format?.name==='wild_wolf_management_english'?JSON.stringify({managementTranslation:'We finished two hundred bags. We sorted out about three kilograms.',summary:'Test observation in English.'}):payload.text?JSON.stringify(interpretation):'Check the existing print queue; no print was submitted.'}]}]});
     }
@@ -135,6 +143,15 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     assert.equal((await call('assist',question,admin)).status,200);assert.equal(analysisCalls,questionCalls,'same question retry does not bill twice');
     assert.equal((await call('assist',{...question,entityId:'wo-b'},admin)).status,409);
     assert.equal((await (await call('chat',undefined,admin,{entityType:'work_order',entityId:'wo-b'})).json()).messages.length,0);
+    const salesQuestion={id:randomUUID(),entityType:'general',entityId:'warehouse',message:'How many TikTok customer orders today?',isTest:true};
+    assert.equal((await call('assist',salesQuestion,admin)).status,200);assert.equal(orderCountReads,1);
+    assert.equal(suppliedCustomerOrders.available,true);assert.equal(suppliedCustomerOrders.counts.allOrders,0);assert.equal(suppliedCustomerOrders.liveMarketplaceCompleteness,'unknown');
+    const sourceAudit=(await db.query<any>("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND entity_id=$1",[salesQuestion.id])).rows[0].details.customerOrders;
+    assert.equal(sourceAudit.sourceQueriedAt,suppliedCustomerOrders.sourceQueriedAt,'exact source snapshot is retained in audit');
+    assert.equal((await call('assist',salesQuestion,admin)).status,200);assert.equal(orderCountReads,1,'completed question keeps original as-of source without rereading');
+    const otherAdmin=unpinned.headers.get('set-cookie')!.split(';')[0];
+    assert.equal((await call('assist',salesQuestion,otherAdmin)).status,409);assert.equal(orderCountReads,1,'cross-actor cached answer rejects before source read');
+    failOrderCount=true;assert.equal((await call('assist',{...salesQuestion,id:randomUUID()},admin)).status,200);assert.equal(suppliedCustomerOrders.available,false);assert.equal(suppliedCustomerOrders.counts,undefined);failOrderCount=false;
     const videoId=randomUUID(),video=Buffer.from('0000ftypisom0000synthetic video'),frameBytes=Buffer.from([255,216,255,0,0]);
     assert.equal((await call('manifest',{...manifest,id:videoId,mediaType:'video',mime:'video/mp4',name:'test.mp4',bytes:video.length,sha256:digest(video)},admin)).status,200);
     assert.equal((await call('chunk',{id:videoId,seq:0,data:video.toString('base64')},admin)).status,200);
