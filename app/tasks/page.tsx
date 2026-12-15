@@ -13,6 +13,7 @@ export default async function TasksPage({
   searchParams: Promise<{ status?: string }>;
 }) {
   const user = await getCurrentUser();
+  const es = user?.preferredLang === "ES";
   const canManage = !!user && MANAGER_ROLES.includes(user.role);
   const { status } = await searchParams;
   const filter = status === "done" ? "DONE" : "OPEN";
@@ -36,13 +37,13 @@ export default async function TasksPage({
   return (
     <AppShell>
       <div className="flex items-center justify-between mb-6 flex-wrap gap-3">
-        <h1 className="text-xl font-bold text-black">Tasks</h1>
+        <h1 className="text-xl font-bold text-black">{es ? "Tareas" : "Tasks"}</h1>
         {canManage && (
           <Link
             href="/tasks/new"
             className="rounded-lg bg-orange-600 hover:bg-orange-500 text-white text-sm font-semibold px-4 py-2 transition-colors"
           >
-            + New task
+            {es ? "+ Nueva tarea" : "+ New task"}
           </Link>
         )}
       </div>
@@ -56,7 +57,7 @@ export default async function TasksPage({
               : "border-neutral-800 text-neutral-400 hover:text-black"
           }`}
         >
-          Open
+          {es ? "Abiertas" : "Open"}
         </Link>
         <Link
           href="/tasks?status=done"
@@ -66,13 +67,15 @@ export default async function TasksPage({
               : "border-neutral-800 text-neutral-400 hover:text-black"
           }`}
         >
-          Done
+          {es ? "Completadas" : "Done"}
         </Link>
       </div>
 
       {tasks.length === 0 ? (
         <p className="text-neutral-400">
-          {filter === "OPEN" ? "No open tasks. 🎉" : "Nothing marked done yet."}
+          {filter === "OPEN"
+            ? (es ? "No hay tareas abiertas. 🎉" : "No open tasks. 🎉")
+            : (es ? "Ninguna tarea se ha marcado como completada." : "Nothing marked done yet.")}
         </p>
       ) : (
         <ul className="space-y-3">
@@ -93,16 +96,16 @@ export default async function TasksPage({
                     <div className="flex items-center gap-2 flex-wrap mb-1">
                       <h2 className="font-semibold text-black">{task.title}</h2>
                       <span className="inline-flex items-center rounded-md border border-neutral-700 bg-neutral-800 px-2.5 py-0.5 text-xs text-neutral-300">
-                        {task.assignedTo ? task.assignedTo.name : task.department ? task.department.name : "Everyone"}
+                        {task.assignedTo ? task.assignedTo.name : task.department ? task.department.name : (es ? "Todos" : "Everyone")}
                       </span>
                     </div>
                     {task.details && (
                       <p className="text-sm text-neutral-400 whitespace-pre-wrap">{task.details}</p>
                     )}
                     <p className="text-xs text-neutral-500 mt-2">
-                      Assigned by {task.assignedBy.name} · {formatDateTime(task.createdAt)}
+                      {es ? "Asignada por" : "Assigned by"} {task.assignedBy.name} · {formatDateTime(task.createdAt)}
                       {task.status === "DONE" && task.completedAt && (
-                        <> · Completed {formatDateTime(task.completedAt)}</>
+                        <> · {es ? "Completada" : "Completed"} {formatDateTime(task.completedAt)}</>
                       )}
                     </p>
                     <ReactionBar
@@ -118,7 +121,7 @@ export default async function TasksPage({
                         type="submit"
                         className="text-sm px-3 py-1.5 rounded-md border border-green-800 text-green-400 hover:bg-green-950/40 shrink-0 transition-colors"
                       >
-                        Mark done
+                        {es ? "Marcar como completada" : "Mark done"}
                       </button>
                     </form>
                   )}
@@ -128,7 +131,7 @@ export default async function TasksPage({
                         type="submit"
                         className="text-sm px-3 py-1.5 rounded-md border border-neutral-700 text-neutral-300 hover:bg-neutral-800 shrink-0 transition-colors"
                       >
-                        Reopen
+                        {es ? "Reabrir" : "Reopen"}
                       </button>
                     </form>
                   )}

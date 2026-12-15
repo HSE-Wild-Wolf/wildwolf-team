@@ -13,23 +13,26 @@ type Target = "everyone" | "person" | "department";
 export default function TaskForm({
   people,
   departments,
+  language = "en",
 }: {
   people: { id: string; name: string }[];
   departments: { id: string; name: string }[];
+  language?: "en" | "es";
 }) {
+  const es = language === "es";
   const [state, formAction, pending] = useActionState(createTaskAction, initialState);
   const [target, setTarget] = useState<Target>("everyone");
 
   return (
     <form action={formAction} className="space-y-5 max-w-xl">
       <div>
-        <label className="block text-sm font-medium text-neutral-300 mb-2">Assign to</label>
+        <label className="block text-sm font-medium text-neutral-300 mb-2">{es ? "Asignar a" : "Assign to"}</label>
         <div className="inline-flex rounded-lg border border-neutral-700 overflow-hidden mb-3">
           {(
             [
-              ["everyone", "Everyone"],
-              ["person", "A person"],
-              ["department", "A department"],
+              ["everyone", es ? "Todos" : "Everyone"],
+              ["person", es ? "Una persona" : "A person"],
+              ["department", es ? "Un departamento" : "A department"],
             ] as const
           ).map(([value, label]) => (
             <button
@@ -50,7 +53,7 @@ export default function TaskForm({
         {target === "person" && (
           <select name="assignedToId" defaultValue="" required className={fieldClass}>
             <option value="" disabled>
-              Select a person
+              {es ? "Selecciona una persona" : "Select a person"}
             </option>
             {people.map((p) => (
               <option key={p.id} value={p.id}>
@@ -63,32 +66,32 @@ export default function TaskForm({
         {target === "department" && (
           <select name="departmentId" defaultValue="" required className={fieldClass}>
             <option value="" disabled>
-              Select a department
+              {es ? "Selecciona un departamento" : "Select a department"}
             </option>
             {departments.map((d) => (
               <option key={d.id} value={d.id}>
                 {d.name}
               </option>
             ))}
-            {departments.length === 0 && <option disabled>No departments yet — add one from Team</option>}
+            {departments.length === 0 && <option disabled>{es ? "Todavía no hay departamentos; agrega uno desde Equipo" : "No departments yet — add one from Team"}</option>}
           </select>
         )}
       </div>
 
       <div>
-        <label className="block text-sm font-medium text-neutral-300 mb-2">Task</label>
+        <label className="block text-sm font-medium text-neutral-300 mb-2">{es ? "Tarea" : "Task"}</label>
         <input
           type="text"
           name="title"
           required
-          placeholder="e.g. Restock thermal labels at station 2"
+          placeholder={es ? "p. ej., Reponer etiquetas térmicas en la estación 2" : "e.g. Restock thermal labels at station 2"}
           className={fieldClass}
         />
       </div>
 
       <div>
         <label className="block text-sm font-medium text-neutral-300 mb-2">
-          Details <span className="text-neutral-500">(optional)</span>
+          {es ? "Detalles" : "Details"} <span className="text-neutral-500">{es ? "(opcional)" : "(optional)"}</span>
         </label>
         <textarea name="details" rows={3} className={fieldClass} />
       </div>
@@ -104,7 +107,7 @@ export default function TaskForm({
         disabled={pending}
         className="rounded-lg bg-orange-600 hover:bg-orange-500 disabled:opacity-60 text-white font-semibold px-5 py-2.5 transition-colors"
       >
-        {pending ? "Assigning…" : "Assign task"}
+        {pending ? (es ? "Asignando…" : "Assigning…") : (es ? "Asignar tarea" : "Assign task")}
       </button>
     </form>
   );
