@@ -1,5 +1,6 @@
 import {z} from 'zod';
 import {request} from './ww-ai-model';
+import {spokenOrderReferences} from './ww-ai-voice-digits';
 
 const decision=z.enum(['none','clarify','execute']);
 const reason=z.enum(['explicit_copy','not_action','missing_reference','ambiguous','unsupported']);
@@ -63,14 +64,16 @@ const instructions='Classify ONLY the current raw employee message supplied as c
 // Returns an intent proposal only. The caller must still deny test/Live sources,
 // verify actor/session, resolve current source/printer facts, persist the exact
 // authorization and dispatch at most once through the authenticated copy bridge.
-export async function classifyCurrentCopyRequest(message:string,language:string,deadline:number):Promise<CopyIntent>{
+export async function classifyCurrentCopyRequest(message:string,language:string,deadline:number,options:{spokenDigits?:boolean}={}):Promise<CopyIntent>{
   if(!copyIntentCandidate(message))return noAction();
   const excluded=exclusion(message);if(excluded)return excluded;
+  const spoken=options.spokenDigits?spokenOrderReferences(message):{references:[],ambiguous:false};
+  if(spoken.ambiguous)return clarify();
   try{
     const result=await request('responses',{
       model:process.env.WW_AI_ASSIST_MODEL||'gpt-6.3-astra',reasoning:{effort:'medium'},store:false,max_output_tokens:900,
-      instructions:instructions+' Employee reply language: '+(language==='es'?'Spanish':'English')+'.',
-      input:[{role:'user',content:[{type:'input_text',text:JSON.stringify({currentMessage:message})}]}],
+      instructions:instructions+(options.spokenDigits?' This is final server ASR of one fresh recorded request. spokenOrderReferences, when supplied, are deterministic literal single-digit-word mappings from marked order references in this same currentMessage, with original sourceText preserved. They may supply the exact orderId in execute; never infer, extend, shorten, correct or reconstruct any other number. authorizationText still echoes the entire original currentMessage unchanged.':'')+' Employee reply language: '+(language==='es'?'Spanish':'English')+'.',
+      input:[{role:'user',content:[{type:'input_text',text:JSON.stringify({currentMessage:message,...(spoken.references.length?{spokenOrderReferences:spoken.references.map(r=>({orderId:r.orderId,sourceText:r.sourceText}))}:{})})}]}],
       text:{format:{type:'json_schema',name:'wild_wolf_current_copy_intent',strict:true,schema:jsonSchema}},
     },deadline);
     if(result?.status!=='completed'||!Array.isArray(result.output)||
@@ -88,7 +91,7 @@ export async function classifyCurrentCopyRequest(message:string,language:string,
     }
     if(value.decision==='clarify')return clarify(value.reason==='missing_reference'?'missing_reference':'ambiguous');
     const current=fold(message);
-    const ids=[...new Set(Array.from(message.matchAll(/(?:^|[^A-Z0-9])(\d{15,20})(?=$|[^A-Z0-9])/gi),m=>m[1]))];
+    const ids=[...new Set([...Array.from(message.matchAll(/(?:^|[^A-Z0-9])(\d{15,20})(?=$|[^A-Z0-9])/gi),m=>m[1]),...spoken.references.map(r=>r.orderId)])];
     const tracks=[...new Set([
       ...Array.from(message.matchAll(/(?:^|[^A-Z0-9])(1Z[A-Z0-9]{16})(?=$|[^A-Z0-9])/gi),m=>m[1].toUpperCase()),
       ...Array.from(message.matchAll(/\b(?:tracking(?:\s+number)?|rastreo|guia)\s*[:#=]?\s*([A-Z0-9]{8,40})(?=$|[^A-Z0-9])/gi),m=>m[1].toUpperCase()),

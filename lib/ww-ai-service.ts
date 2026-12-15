@@ -361,14 +361,14 @@ async function chatHistory(a:Actor,url:URL) {
 }
 const TYPED_COPY_EXECUTION_ENABLED=true;
 const typedCopyDispatchEnabled=()=>TYPED_COPY_EXECUTION_ENABLED&&process.env.WW_AI_TYPED_COPY_DISABLED!=='1';
-async function previewCopyIntent(a:Actor,b:Record<string,unknown>){
+async function previewCopyIntent(a:Actor,b:Record<string,unknown>,spokenDigits=false){
   ensure(MANAGERS.includes(a.role)&&b.isTest===true,'copy_preview','Manager test preview required.',403);
   ensure(uuid(b.id),'request_id','Invalid preview ID');
   const message=text(b.message,12000);
   ensure(message.trim(),'empty','Supply a preview message.');
   const job=await reserveModelJob(a,'assist',String(b.id));
   try{
-    const plan=await classifyCurrentCopyRequest(message,b.language==='es'?'es':'en',Date.now()+40000);
+    const plan=await classifyCurrentCopyRequest(message,b.language==='es'?'es':'en',Date.now()+40000,{spokenDigits});
     await transaction(async c=>{
       await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({copyIntentPreview:true})]);
       await audit(c,a,'shipping_copy_intent_previewed',String(b.id),{decision:plan.decision,reason:plan.reason,orderId:plan.orderId,isTest:true,executionEnabled:false});
@@ -382,8 +382,8 @@ type VoiceSource={evidenceId:string;sourceHash:string;transcriptHash:string};
 type CopyCaller={allowShippingCopy:boolean;sessionHash:string;voiceSource?:VoiceSource;dispatchAuthority?:boolean;deadline?:number};
 async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowShippingCopy:false,sessionHash:''}) {
   ensure(uuid(b.id),'request_id','Invalid question ID');
-  const type=text(b.entityType,20),id=text(b.entityId,100),message=text(b.message,12000).trim();
-  ensure(message,'empty','Ask a question / Haz una pregunta.');
+  const type=text(b.entityType,20),id=text(b.entityId,100),rawMessage=text(b.message,12000),message=caller.voiceSource?rawMessage:rawMessage.trim();
+  ensure(message.trim(),'empty','Ask a question / Haz una pregunta.');
   const isTest=b.isTest===true || /^ww-ai-verification-/i.test(a.id);
   ensure(!isTest || MANAGERS.includes(a.role),'test_permission','Manager access required for test questions',403);
   const voice=!!caller.voiceSource;
@@ -422,6 +422,19 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
     });
     return json({...result,inventoryPosted:false,shippingPreflights:[]});
   }
+  async function finishVoicePreview(plan:Awaited<ReturnType<typeof classifyCurrentCopyRequest>>){
+    const es=language==='es';
+    const reply=plan.decision==='clarify'?copyReply('reference_required',null,null,language):
+      isTest&&plan.decision==='execute'?(es?'Grabación de prueba entendida: copia existente de TikTok para el pedido '+plan.orderId+'. No se envió ninguna impresión ni se compró franqueo.':'Test recording understood: existing TikTok copy for order '+plan.orderId+'. No print was sent or postage purchased.'):
+      es?'La grabación se conserva sin enviar ninguna impresión ni comprar franqueo.':'The recording is retained without sending a print or purchasing postage.';
+    const voiceCopyPreview={plan,executionEnabled:false};
+    await transaction(async c=>{
+      await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,reply]);
+      if(job)await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({voiceCopyPreview:true})]);
+      await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,shippingPreflights:[],voiceCopyPreview});
+    });
+    return json({reply,inventoryPosted:false,shippingPreflights:[],voiceCopyPreview});
+  }
   try{
     if(enabled){
       // Existing authorizations always reconcile by status before any new model,
@@ -431,12 +444,13 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
     }
     if(claimed.reply){
       const saved=(await pool().query("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND entity_id=$1 AND actor_id=$2 AND details->>'entityType'=$3 AND details->>'entityId'=$4 ORDER BY created_at DESC LIMIT 1",[b.id,a.id,type,id])).rows[0]?.details;
-      return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(saved?.shippingPreflights)?saved.shippingPreflights:[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{})});
+      return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(saved?.shippingPreflights)?saved.shippingPreflights:[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{})});
     }
     await entity(type,id);
     job=await reserveModelJob(a,'assist',String(b.id));
+    if(voice&&(!enabled||!dispatchEnabled||!claimed.dispatchAuthority)&&copyIntentCandidate(message))return await finishVoicePreview(await classifyCurrentCopyRequest(message,language,deadline,{spokenDigits:true}));
     if(enabled&&dispatchEnabled&&claimed.dispatchAuthority&&copyIntentCandidate(message)){
-      const plan=await classifyCurrentCopyRequest(message,language,deadline);
+      const plan=await classifyCurrentCopyRequest(message,language,deadline,{spokenDigits:voice});
       if(plan.decision==='clarify')return await finishCopy({reply:copyReply('reference_required',null,null,language),shippingCopy:{version:1,status:'reference_required',requestId:b.id,postagePurchased:false,physicalPrintVerified:false}});
       if(plan.decision==='execute'){
         const result=await actions.execute({requestId:String(b.id),actorId:a.id,entityType:type,entityId:id,sessionHash:caller.sessionHash,route,language,deadline,plan});
@@ -519,12 +533,12 @@ async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:stri
     const chat=(await pool().query("SELECT reply,state FROM ww_ai_chat_requests WHERE id=$1 AND actor_id=$2 AND entity_type=$3 AND entity_id=$4",[b.id,a.id,before.binding.entityType,before.binding.entityId])).rows[0];
     const saved=chat?.state==='complete'?(await pool().query("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND actor_id=$1 AND entity_id=$2 ORDER BY created_at DESC LIMIT 1",[a.id,b.id])).rows[0]?.details:null;
     const state=chat?.state==='complete'?'complete':chat?.state==='failed'||before.state==='failed'||!chat&&Date.now()>=Date.parse(before.binding.expiresAt)?'failed':before.state==='cancelled'?'cancelled':'pending';
-    return json({id:b.id,evidenceId:before.binding.evidenceId,...(before.message?{transcript:before.message}:{}),status:state,...(chat?.state==='complete'?{reply:chat.reply,shippingPreflights:saved?.shippingPreflights||[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{})}:{})});
+    return json({id:b.id,evidenceId:before.binding.evidenceId,...(before.message?{transcript:before.message}:{}),status:state,...(chat?.state==='complete'?{reply:chat.reply,shippingPreflights:saved?.shippingPreflights||[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{})}:{})});
   }
   if(op==='voice-status')return await voiceStatus();
   if(op==='voice-copy-preview'){
     ensure(MANAGERS.includes(a.role)&&before.binding.isTest&&before.state==='complete'&&before.message,'voice_preview','A completed manager test recording is required.',403);
-    return await previewCopyIntent(a,{...b,message:before.message,isTest:true});
+    return await previewCopyIntent(a,{...b,message:before.message,isTest:true},true);
   }
   const priorSubmission=await pool().query("SELECT id FROM ww_ai_audit WHERE action='voice_request_assist_started' AND actor_id=$1 AND entity_id=$2 LIMIT 1",[a.id,b.id]);
   if(priorSubmission.rows.length)return await voiceStatus();

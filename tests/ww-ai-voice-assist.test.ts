@@ -63,7 +63,7 @@ async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean}={}){
         calls.semantic++;events.push('SEMANTIC');
         assert.equal(body.store,false);assert.equal(body.tools,undefined);
         const supplied=JSON.parse(body.input[0].content[0].text),message=supplied.currentMessage;
-        assert.deepEqual(Object.keys(supplied),['currentMessage']);
+        assert.deepEqual(Object.keys(supplied),supplied.spokenOrderReferences?['currentMessage','spokenOrderReferences']:['currentMessage']);
         const document=/lista de empaque|packing slip/i.test(message)?'slip':'label';
         return Response.json({status:'completed',output:[{type:'message',status:'completed',content:[{type:'output_text',text:JSON.stringify({decision:'execute',document,orderId:ORDER,tracking:null,authorizationText:message,reason:'explicit_copy'})}]}]});
       }
@@ -129,17 +129,17 @@ test('voice test transport retains final server ASR, ignores supplied text, and 
  try{
   const b=voiceBody(f,{isTest:true,message:'Client must not choose this message'});
   assert.equal((await f.call(b,'a','voice-reserve')).response.status,201);
-  await uploadVoice(f,b);f.setAsr(ES);
+  const raw='  '+ES+' \n';await uploadVoice(f,b);f.setAsr(raw);
   const r=await f.call({...b,transcript:EN,message:EN},'a','voice-assist');
-  assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.transcript,ES);
+  assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.transcript,raw);
   assert.equal(r.body.shippingCopy,undefined);assert.equal(f.getAsrCalls(),1);assert.equal(f.calls.posts,0);
-  assert.equal(f.calls.semantic,0);assert.equal(f.calls.genericModel,1);
+  assert.equal(f.calls.semantic,1);assert.equal(f.calls.genericModel,0);assert.equal(r.body.voiceCopyPreview.executionEnabled,false);
   const source=(await f.db.query<Record<string,any>>('SELECT message,is_test FROM ww_ai_chat_requests WHERE id=$1',[b.id])).rows[0];
-  assert.deepEqual(source,{message:ES,is_test:true});
-  const e=(await f.db.query<Record<string,any>>('SELECT transcript FROM ww_ai_evidence WHERE id=$1',[b.evidenceId])).rows[0];assert.equal(e.transcript,ES);
-  const before={...f.calls},status=await f.call(b,'a','voice-status');assert.equal(status.body.status,'complete');assert.equal(status.body.transcript,ES);
+  assert.deepEqual(source,{message:raw,is_test:true});
+  const e=(await f.db.query<Record<string,any>>('SELECT transcript FROM ww_ai_evidence WHERE id=$1',[b.evidenceId])).rows[0];assert.equal(e.transcript,raw);
+  const before={...f.calls},status=await f.call(b,'a','voice-status');assert.equal(status.body.status,'complete');assert.equal(status.body.transcript,raw);
   assert.deepEqual(f.calls,before);assert.equal(f.getAsrCalls(),1);assert.equal(JSON.stringify(status.body).includes('sessionHash'),false);
-  const p=await f.call({id:b.evidenceId},'a','process');assert.equal(p.response.status,200);assert.equal(p.body.transcript,ES);assert.deepEqual(f.calls,before);
+  const p=await f.call({id:b.evidenceId},'a','process');assert.equal(p.response.status,200);assert.equal(p.body.transcript,raw);assert.deepEqual(f.calls,before);
   const typed=await f.call({...b,message:ES});assert.equal(typed.response.status,409);assert.equal(typed.body.code,'voice_source');
  }finally{await f.close();}
 });
@@ -164,7 +164,7 @@ test('voice EN label and ES slip execute once with canonical source and status-o
  if(!(await health.json()).voiceExistingCopyEnabled){t.skip('Staged voice execution gate disabled; must run before enable release');return;}
  const f=await fixture();
  try{
-  for(const [message,language,document] of [[EN,'en','label'],[ES,'es','slip']] as const){
+  for(const [message,language,document] of [[EN,'en','label'],[ES,'es','slip'],['Print the existing TikTok label copy for order '+[...ORDER].map(n=>['zero','one','two','three','four','five','six','seven','eight','nine'][+n]).join(' ')+'.','en','label']] as const){
    const b=voiceBody(f,{language});const reserve=await f.call(b,'a','voice-reserve');
    assert.equal(reserve.response.status,201);assert.equal(reserve.body.executionEnabled,true,'voice release gate must be enabled for positive acceptance');
    await uploadVoice(f,b);f.setAsr(message);
@@ -179,7 +179,7 @@ test('voice EN label and ES slip execute once with canonical source and status-o
    assert.equal(f.getAsrCalls(),asr);
    const replay=await f.call(b,'a','voice-assist');assert.equal(replay.body.shippingCopy.status,'queued');assert.equal(f.getAsrCalls(),asr);
   }
-  assert.equal(f.calls.posts,2);assert.equal(f.calls.semantic,2);assert.equal(f.calls.genericModel,0);
+  assert.equal(f.calls.posts,3);assert.equal(f.calls.semantic,3);assert.equal(f.calls.genericModel,0);
  }finally{await f.close();}
 });
 test('voice lost acknowledgment and failed final response reconcile without new ASR, model, source or POST',async t=>{
@@ -213,6 +213,6 @@ test('voice stop prevents new authority and issued ticket redemption while exist
   const disabled=voiceBody(f);assert.equal((await f.call(disabled,'a','voice-reserve')).body.executionEnabled,false);
   await uploadVoice(f,disabled);delete process.env.WW_AI_VOICE_COPY_DISABLED;
   const before={...f.calls};const r=await f.call(disabled,'a','voice-assist');assert.equal(r.response.status,200);assert.equal(r.body.shippingCopy,undefined);
-  assert.equal(f.calls.posts,before.posts);assert.equal(f.calls.semantic,before.semantic);
+  assert.equal(f.calls.posts,before.posts);assert.equal(f.calls.semantic,before.semantic+1);assert.equal(r.body.voiceCopyPreview.executionEnabled,false);
  }finally{delete process.env.WW_AI_VOICE_COPY_DISABLED;await f.close();}
 });

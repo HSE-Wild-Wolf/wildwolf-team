@@ -17,7 +17,7 @@ const ROUTE={version:1 as const,requestedPrinterId:11,printerId:22,station:'Synt
 const WAV=Buffer.concat([Buffer.from('RIFF'),Buffer.from([40,0,0,0]),Buffer.from('WAVEfmt '),Buffer.alloc(32)]);
 const result=(id:string)=>({id,phase:'complete',ok:true,status:200,printStatus:'queued',jobId:876,physicalPrintVerified:false,postagePurchased:false});
 const responseMessage=(text:string)=>({status:'completed',output:[{type:'message',status:'completed',content:[{type:'output_text',text}]}]});
-async function fixture(options:{failGeneric?:boolean;failChatInsert?:boolean}={}){
+async function fixture(options:{failGeneric?:boolean;failChatInsert?:boolean;transcript?:string}={}){
  Object.assign(process.env,{NODE_ENV:'test',SESSION_SECRET:SECRET,OPENAI_API_KEY:'synthetic-never-live',WW_AI_OPS_READ_KEY:'synthetic-read',WW_AI_PROXY_SECRET:'synthetic-proxy'});
  const db=new PGlite();
  await db.exec('CREATE TABLE "User"(id text PRIMARY KEY,name text,role text,"preferredLang" text,"pinHash" text,active boolean);CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
@@ -39,7 +39,7 @@ async function fixture(options:{failGeneric?:boolean;failChatInsert?:boolean}={}
  const savedFetch=globalThis.fetch,calls={asr:0,semantic:0,generic:0,source:0,posts:0,gets:0,unexpected:0},tickets:string[]=[];
  globalThis.fetch=async(input,init)=>{
   const url=new URL(String(input));
-  if(url.origin==='https://api.openai.com'&&url.pathname==='/v1/audio/transcriptions'){calls.asr++;return Response.json({text:MESSAGE});}
+  if(url.origin==='https://api.openai.com'&&url.pathname==='/v1/audio/transcriptions'){calls.asr++;return Response.json({text:options.transcript??MESSAGE});}
   if(url.origin==='https://api.openai.com'&&url.pathname==='/v1/responses'){
    const b=JSON.parse(String(init?.body));
    if(b.text?.format?.name==='wild_wolf_current_copy_intent'){
@@ -84,12 +84,12 @@ async function fixture(options:{failGeneric?:boolean;failChatInsert?:boolean}={}
  return {db,database,transaction,body,call,upload,audit,health,redeem,calls,tickets,close:async()=>{globalThis.fetch=savedFetch;await db.close();assert.equal(calls.unexpected,0);}};
 }
 test('duplicate voice-assist after model failure is status-only and cannot classify or dispatch again',async()=>{
- const f=await fixture({failGeneric:true});
+ const failedMessage='What do we pack next?',f=await fixture({failGeneric:true,transcript:failedMessage});
  try{
   const b=f.body();assert.equal((await f.call(b,'voice-reserve')).response.status,201);await f.upload(b);
   const first=await f.call(b,'voice-assist');assert.equal(first.response.status,503);assert.equal(f.calls.asr,1);assert.equal(f.calls.generic,1);
   const before={...f.calls};
-  const retry=await f.call(b,'voice-assist');assert.equal(retry.response.status,200);assert.equal(retry.body.status,'failed');assert.equal(retry.body.transcript,MESSAGE);
+  const retry=await f.call(b,'voice-assist');assert.equal(retry.response.status,200);assert.equal(retry.body.status,'failed');assert.equal(retry.body.transcript,failedMessage);
   assert.deepEqual(f.calls,before);assert.equal(f.calls.semantic,0);assert.equal(f.calls.posts,0);
   assert.equal((await f.audit(b.id,'voice_request_assist_started')).length,1);
   assert.equal((await f.db.query('SELECT * FROM ww_ai_shipping_copy_authorizations WHERE request_id=$1',[b.id])).rows.length,0);
