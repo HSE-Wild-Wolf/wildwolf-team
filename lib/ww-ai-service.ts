@@ -1,6 +1,7 @@
 import { randomBytes, timingSafeEqual, createHmac } from 'node:crypto';
 import { after } from 'next/server';
 import { liveHandlers } from './ww-ai-live-service';
+import { liveEvidenceArchive, liveArchiveModelContext } from './ww-ai-live-evidence';
 import { Pool, type PoolClient } from 'pg';
 import { ApiError, ensure, text, uuid, digest, MAX_BYTES, CHUNK_BYTES, validMedia, sortoutMeasurement, disposition, byteRange, easternDay } from './ww-ai-rules';
 import { workOrder, opsRead } from './ww-ai-source';
@@ -296,15 +297,17 @@ async function processEvidence(a:Actor,b:Record<string,unknown>) {
   const e=await evidenceRecord(b.id);
   ensure(e.upload_status==='uploaded','not_uploaded','Wait for upload completion / Espera a que termine la carga.',409);
   ensure(e.uploader_id===a.id || MANAGERS.includes(a.role),'processor','Only the uploader or a manager may retry processing / Solo quien cargó la evidencia o gerencia puede reintentar.',403);
-  if(e.processing_status==='complete' && !e.processing_error)return json({id:e.id,analysis:e.analysis,transcript:e.transcript,complete:true});
+  const liveArchive=await liveEvidenceArchive((sql,args)=>pool().query(sql,args),e);
+  const refreshLiveArchive=!!liveArchive && e.analysis?.liveConversation?.fingerprint!==liveArchive.fingerprint;
+  if(e.processing_status==='complete' && !e.processing_error && !refreshLiveArchive)return json({id:e.id,analysis:e.analysis,transcript:e.transcript,complete:true});
   ensure(aiConfigured(),'ai_not_configured','Transcription is not configured. The original is saved / La transcripción no está configurada. El original está guardado.',503);
-  const claimed=await pool().query("UPDATE ww_ai_evidence SET processing_status='processing',processing_started_at=now(),processing_error=null WHERE id=$1 AND (processing_status<>'complete' OR processing_error IS NOT NULL) AND (processing_status<>'processing' OR processing_started_at<now()-interval '2 minutes') RETURNING id",[e.id]);
+  const claimed=await pool().query("UPDATE ww_ai_evidence SET processing_status='processing',processing_started_at=now(),processing_error=null WHERE id=$1 AND (processing_status<>'complete' OR processing_error IS NOT NULL OR $2::boolean) AND (processing_status<>'processing' OR processing_started_at<now()-interval '2 minutes') RETURNING id",[e.id,refreshLiveArchive]);
   ensure(claimed.rows.length,'processing','Processing is already in progress / El procesamiento ya está en curso.',409);
   let job:string | number | undefined;
   try{
     job=await reserveModelJob(a,'evidence',e.id);
     const deadline=Date.now()+48000;
-    const context=await modelContext(e.entity_type,e.entity_id,e.is_test);
+    const context=liveArchive?{liveConversation:liveArchiveModelContext(liveArchive)}:await modelContext(e.entity_type,e.entity_id,e.is_test);
     const frames=await pool().query('SELECT data FROM ww_ai_frames WHERE evidence_id=$1 ORDER BY seq',[e.id]);
     const images:string[]=frames.rows.map(r=>'data:image/jpeg;base64,'+r.data.toString('base64'));
     let original=e.transcript || e.note || '', warning:string|null=null;
@@ -321,6 +324,8 @@ async function processEvidence(a:Actor,b:Record<string,unknown>) {
     }
     const language=b.language==='es'?'es':b.language==='en'?'en':a.preferredLang==='ES'?'es':'en';
     const result=await analyzeEvidence({...context,capturedContext:e.context_snapshot,videoAudioWarning:warning},original,images,language,deadline);
+    // Canonical backend history is server-owned metadata, never model-authored original speech.
+    if(liveArchive)Object.assign(result.analysis,{liveConversation:liveArchive});
     await transaction(async c=>{
       await c.query("UPDATE ww_ai_evidence SET processing_status='complete',detected_language=$2,management_translation=$3,summary=$4,analysis=$5,processing_error=$6 WHERE id=$1",[e.id,result.analysis.language,result.analysis.managementTranslation,result.analysis.summary,JSON.stringify(result.analysis),warning]);
       await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify(result.usage || {})]);

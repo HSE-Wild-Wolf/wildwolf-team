@@ -42,7 +42,8 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
   installAiTestPool(adapter as unknown as Pool);
   const sourceCalls:string[]=[];
   let asrCalls=0,analysisCalls=0,failAnalysis=true,failAsr=false,orderCountReads=0,failOrderCount=false;
-  let suppliedCustomerOrders:any=null;
+  let suppliedCustomerOrders:any=null,suppliedLiveArchive:any=null;
+  let completeDuringAnalysis:(()=>Promise<void>)|null=null;
   const interpretation={language:'mixed',managementTranslation:'Two hundred bags; about three kilograms sorted out.',summary:'Test observation',employeeReply:'Guardado para revisión.',quantities:[{value:3,unit:'kg',sourceText:'about three kilos',kind:'sorted_weight',approximate:true,requiresConfirmation:true}],sortoutReasons:['too thin'],qualityConcerns:[],positiveFeedback:[],safetyConcern:false};
   const originalFetch=globalThis.fetch;
   globalThis.fetch=async(input,init)=>{
@@ -57,6 +58,7 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
       if(String(input).endsWith('audio/transcriptions')){asrCalls++;return failAsr?Response.json({error:{code:'credit_balance_exhausted'}},{status:429}):Response.json({text:'Terminamos two hundred bags. Separamos about three kilos.'});}
       analysisCalls++;if(failAnalysis)return Response.json({error:{code:'insufficient_quota'}},{status:429});
       const payload=JSON.parse(String(init?.body));assert.equal(payload.store,false);
+      if(payload.text?.format?.name==='wild_wolf_observation'){const context=JSON.parse(payload.input[0].content[0].text).verifiedContext;suppliedLiveArchive=context.liveConversation||null;if(suppliedLiveArchive){assert.equal(context.openWorkOrders,undefined);assert.equal(context.customerOrders,undefined);assert.match(payload.instructions,/archived Live conversation/);if(completeDuringAnalysis){const finish=completeDuringAnalysis;completeDuringAnalysis=null;await finish();}}}
       if(!payload.text){assert.equal(payload.model,process.env.WW_AI_ASSIST_MODEL || 'gpt-6.3-astra');assert.equal(payload.reasoning.effort,'medium');assert.equal(payload.max_output_tokens,3500);const context=JSON.parse(payload.input[0].content[0].text).verifiedOperationalContext;suppliedCustomerOrders=context.customerOrders || null;if(suppliedCustomerOrders)assert.match(payload.instructions,/MUST NOT be summed/);}
       if(payload.text?.format?.name!=='wild_wolf_management_english')assert.match(payload.instructions,/NO inventory-writing/);
       return Response.json({status:'completed',output:[{type:'message',content:[{type:'output_text',text:payload.text?.format?.name==='wild_wolf_management_english'?JSON.stringify({managementTranslation:'We finished two hundred bags. We sorted out about three kilograms.',summary:'Test observation in English.'}):payload.text?JSON.stringify(interpretation):'Check the existing print queue; no print was submitted.'}]}]});
@@ -139,6 +141,47 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     assert.equal(interpreted.inventoryPosted,false);assert.equal(interpreted.analysis.quantities[0].requiresConfirmation,true);
     assert.equal(asrCalls,1,'retry reuses the saved original-language transcript');
     const completedCalls=analysisCalls;assert.equal((await call('process',{id:audioId},admin)).status,200);assert.equal(analysisCalls,completedCalls,'completed processing is duplicate-safe');
+
+    // A completed pre-Live analysis refreshes from its own uploader's canonical historical answer.
+    const liveId=randomUUID(),liveRequest=randomUUID(),liveSource='Live microphone transcript through 12000ms (provider sideband). Original speech follows:\nHow many TikTok customer orders were created today?';
+    const historicalReply='40 distinct TikTok orders, as of 10:58:23 UTC. Live sync completeness is unverified.';
+    await db.query("INSERT INTO ww_ai_live_sessions(id,actor_id,entity_type,entity_id,evidence_id,is_test,language,offer_hash,state,context_snapshot,expires_at,finalization,closed_at) VALUES($1,'admin','work_order','wo-a',$2,true,'en','test-hash','closed','{}',now(),'confirmed',now())",[liveId,audioId]);
+    await db.query("INSERT INTO ww_ai_chat_requests(id,actor_id,entity_type,entity_id,message,reply,state,is_test) VALUES($1,'admin','work_order','wo-a',$2,$3,'complete',true)",[liveRequest,liveSource,historicalReply]);
+    await db.query("INSERT INTO ww_ai_live_delegations(session_id,delegation_id,request_id,cutoff_ms,source_text,state,reply) VALUES($1,'delegation-one',$2,12000,$3,'complete',$4)",[liveId,liveRequest,liveSource,historicalReply]);
+    await db.query("INSERT INTO ww_ai_audit(actor_id,action,entity_id,details) VALUES('admin','employee_assisted',$1,$2)",[liveRequest,JSON.stringify({entityType:'work_order',entityId:'wo-a',customerOrders:{available:true,counts:{allOrders:40},sourceQueriedAt:'2026-12-15T10:58:23Z',liveMarketplaceCompleteness:'unknown'}})]);
+    const originalTranscript=processed.transcript,sourceReadCount=sourceCalls.length,orderReadCount=orderCountReads,asrCount=asrCalls;
+    const managerCookie=unpinned.headers.get('set-cookie')!.split(';')[0];
+    const archiveResponse=await call('process',{id:audioId,language:'en'},managerCookie);
+    assert.equal(archiveResponse.status,200);
+    const archive=(await archiveResponse.json()).analysis;
+    assert.equal(archive.liveConversation.actorId,'admin','a processing manager cannot substitute their own history');
+    assert.equal(archive.liveConversation.responses[0].reply,historicalReply);
+    assert.equal(archive.liveConversation.responses[0].sourceSnapshot.counts.allOrders,40);
+    assert.equal(suppliedLiveArchive.kind,'historical_backend_responses');
+    assert.equal(archive.liveConversation.heardByEmployee,'unverified');
+    assert.deepEqual(archive.quantities,[],'historical backend counts cannot become observed quantities');
+    assert.equal(sourceCalls.length,sourceReadCount,'archival analysis does not refetch a production queue');
+    assert.equal(orderCountReads,orderReadCount,'archival analysis never fetches current customer facts');
+    assert.equal(asrCalls,asrCount,'cached raw ASR stays separate and unchanged');
+    assert.equal((await db.query<any>('SELECT transcript FROM ww_ai_evidence WHERE id=$1',[audioId])).rows[0].transcript,originalTranscript);
+    const archiveCalls=analysisCalls;
+    assert.equal((await call('process',{id:audioId},admin)).status,200);
+    assert.equal(analysisCalls,archiveCalls,'unchanged historical snapshot is duplicate-safe');
+    const correctedRequest=randomUUID(),correctedSource=liveSource+'\nActually, use the corrected product.';
+    await db.query("INSERT INTO ww_ai_chat_requests(id,actor_id,entity_type,entity_id,message,state,is_test) VALUES($1,'admin','work_order','wo-a',$2,'pending',true)",[correctedRequest,correctedSource]);
+    await db.query("INSERT INTO ww_ai_live_delegations(session_id,delegation_id,request_id,cutoff_ms,source_text) VALUES($1,'delegation-two',$2,18000,$3)",[liveId,correctedRequest,correctedSource]);
+    const correctedReply='The corrected product has 2 distinct orders in the historical snapshot; sync is unverified.';
+    completeDuringAnalysis=async()=>{
+      await db.query("UPDATE ww_ai_chat_requests SET state='complete',reply=$2,updated_at=now() WHERE id=$1",[correctedRequest,correctedReply]);
+      await db.query("UPDATE ww_ai_live_delegations SET state='complete',reply=$2 WHERE request_id=$1",[correctedRequest,correctedReply]);
+    };
+    const pendingArchive=(await (await call('process',{id:audioId},admin)).json()).analysis.liveConversation;
+    assert.equal(pendingArchive.historyCoverage,'incomplete','an in-flight model sees a labeled historical snapshot, never a false completeness claim');assert.equal(pendingArchive.responses.length,1);
+    const correctedArchive=(await (await call('process',{id:audioId},admin)).json()).analysis.liveConversation;
+    assert.equal(correctedArchive.responses.length,2);assert.equal(correctedArchive.responses[0].reply,historicalReply);
+    assert.equal(correctedArchive.responses[1].reply,correctedReply);assert.notEqual(correctedArchive.fingerprint,pendingArchive.fingerprint);
+    assert.equal(orderCountReads,orderReadCount);
+
     const question={id:randomUUID(),entityType:'work_order',entityId:'wo-a',message:'I need a label',isTest:true};
     assert.equal((await call('assist',question,admin)).status,200);const questionCalls=analysisCalls;
     assert.equal((await call('assist',question,admin)).status,200);assert.equal(analysisCalls,questionCalls,'same question retry does not bill twice');
