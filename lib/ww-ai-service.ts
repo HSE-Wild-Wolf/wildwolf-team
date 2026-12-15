@@ -376,7 +376,7 @@ async function previewCopyIntent(a:Actor,b:Record<string,unknown>,spokenDigits=f
     return json({plan,executionEnabled:false,printQueued:false,postagePurchased:false,physicalPrintVerified:false});
   }catch(e){await pool().query("UPDATE ww_ai_model_usage SET status='failed',completed_at=now() WHERE id=$1",[job]);throw e;}
 }
-const VOICE_COPY_EXECUTION_ENABLED=false;
+const VOICE_COPY_EXECUTION_ENABLED=true;
 const voiceCopyDispatchEnabled=()=>VOICE_COPY_EXECUTION_ENABLED&&typedCopyDispatchEnabled()&&process.env.WW_AI_VOICE_COPY_DISABLED!=='1';
 type VoiceSource={evidenceId:string;sourceHash:string;transcriptHash:string;targetOrderId:string|null};
 type CopyCaller={allowShippingCopy:boolean;sessionHash:string;voiceSource?:VoiceSource;dispatchAuthority?:boolean;deadline?:number};
