@@ -468,6 +468,7 @@ export async function handleAi(req:Request) {
     const a=await actor(req);
     const expectedActor=url.searchParams.get('actorId');
     ensure(!expectedActor || expectedActor===a.id,'actor_changed','The employee changed. Sign in again / Cambió la persona. Inicia sesión otra vez.',403);
+    if(op==='live-open-sessions' && req.method==='GET')return json(await liveVoice.openSessions(a));
     if(op==='live-status' && req.method==='GET')return json(await liveVoice.status(a,url.searchParams.get('id')));
     if(op==='session' && req.method==='GET')return json({user:safeActor(a),aiConfigured:aiConfigured(),inventoryWrites:false});
     if(op==='logout' && req.method==='POST') {

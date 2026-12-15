@@ -22,7 +22,7 @@ export function liveHandlers(d:Dependencies){
       const existing=(await c.query('SELECT event_hash FROM ww_ai_live_events WHERE session_id=$1 AND provenance=$2 AND event_id=$3',[id,provenance,event.event_id])).rows[0];
       if(existing){ensure(existing.event_hash===hash,'live_event_conflict','Conflicting conversation event',409);return;}
       const limit=(await c.query('SELECT count(*)::int AS n FROM ww_ai_live_events WHERE session_id=$1',[id])).rows[0];
-      ensure(limit.n<2500,'live_limit','Save and start another conversation / Guarda e inicia otra conversación.',413);
+      ensure(limit.n<2500 || provenance==='provider_sideband'&&event.type==='session.closed','live_limit','Save and start another conversation / Guarda e inicia otra conversación.',413);
       await c.query('INSERT INTO ww_ai_live_events(session_id,event_id,provenance,event_type,event_hash,payload) VALUES($1,$2,$3,$4,$5,$6)',[id,event.event_id,provenance,event.type,hash,JSON.stringify(event)]);
       if(provenance==='provider_sideband' && event.type==='session.closed'){
         await c.query("UPDATE ww_ai_live_sessions SET state='closed',finalization='confirmed',closed_at=now(),usage=$2 WHERE id=$1",[id,JSON.stringify(event.usage)]);
@@ -39,7 +39,7 @@ export function liveHandlers(d:Dependencies){
         return !row || !!row.close_requested_at || row.state==='closed' || row.state==='uncertain' || new Date(row.expires_at).getTime()<=Date.now();
       },
       ended:async(confirmed,reason)=>{
-        await query("UPDATE ww_ai_live_sessions SET state=CASE WHEN finalization='confirmed' THEN 'closed' ELSE 'uncertain' END,failure_code=CASE WHEN finalization='confirmed' THEN null ELSE $2 END,heartbeat_at=now() WHERE id=$1",[id,confirmed?'final_event_not_persisted':reason]);
+        try{await query("UPDATE ww_ai_live_sessions SET state=CASE WHEN finalization='confirmed' THEN 'closed' ELSE 'uncertain' END,failure_code=CASE WHEN finalization='confirmed' THEN null ELSE $2 END,heartbeat_at=now() WHERE id=$1",[id,confirmed?'final_event_not_persisted':reason]);}catch{/* Database loss must not prevent known-session closure. */}
         if(!confirmed)try{await (d.closeProvider||closeProviderLive)(providerId,event=>saveEvent(id,event,'provider_sideband'));}catch{/* Known ID remains uncertain; never create a replacement automatically. */}
       }
     },duration);
@@ -117,6 +117,7 @@ export function liveHandlers(d:Dependencies){
     return {closeRequested:true,finalization:(await owned(a,row.id)).finalization};
   }
   async function status(a:Actor,id:unknown){const row=await owned(a,id);return {id:row.id,state:row.state,finalization:row.finalization,usage:row.usage,expiresAt:row.expires_at,heartbeatAt:row.heartbeat_at,evidenceId:row.evidence_id};}
-  return {create,events,delegate,close,status};
+  async function openSessions(a:Actor){return {sessions:(await query("SELECT id,state,finalization,evidence_id AS \"evidenceId\",is_test AS \"isTest\",created_at AS \"createdAt\",heartbeat_at AS \"heartbeatAt\" FROM ww_ai_live_sessions WHERE actor_id=$1 AND state NOT IN ('closed','failed') ORDER BY created_at DESC LIMIT 10",[a.id])).rows};}
+  return {create,events,delegate,close,status,openSessions};
 }
 

@@ -10,11 +10,11 @@ import {ApiError} from '../lib/ww-ai-rules';
 const offer='v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:synthetic\r\n';
 const a={id:'a',name:'A',role:'ADMIN',preferredLang:'EN'},b={...a,id:'b'},employee={...a,role:'EMPLOYEE'};
 async function fixture(){
-  const db=new PGlite();let creations=0,recoveries=0,executions=0,failCreate=false,losePersistence=false,tail=Promise.resolve();
+  const db=new PGlite();let creations=0,recoveries=0,executions=0,failCreate=false,losePersistence=false,loseWatchPersistence=false,tail=Promise.resolve();
   await db.exec('CREATE TABLE "User"(id text PRIMARY KEY); INSERT INTO "User" VALUES(\'a\'),(\'b\'),(\'ww-ai-verification-manager\'); CREATE TABLE ww_ai_model_usage(id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,status text,usage jsonb,completed_at timestamptz); CREATE TABLE ww_ai_evidence(id uuid PRIMARY KEY,uploader_id text,entity_type text,entity_id text,is_test boolean); CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
   await db.exec(await readFile(new URL('../prisma/migrations/20261215110000_live_voice_pilot/migration.sql',import.meta.url),'utf8'));
   const observers=new Map<string,any>(),scheduled:Array<()=>Promise<void>>=[],messages:any[]=[],requests=new Map<string,string>();
-  const query=async(sql:string,args:unknown[]=[])=>{if(losePersistence&&(/SET provider_session_id/.test(sql)||/SET state=\$2/.test(sql)))throw new Error('synthetic database outage');return db.query(sql,args);};
+  const query=async(sql:string,args:unknown[]=[])=>{if(loseWatchPersistence&&/SET state=CASE WHEN finalization/.test(sql)||losePersistence&&(/SET provider_session_id/.test(sql)||/SET state=\$2/.test(sql)))throw new Error('synthetic database outage');return db.query(sql,args);};
   const deps:any={pool:()=>({query}),transaction:(fn:any)=>{const work=tail.then(async()=>{await db.exec('BEGIN');try{const r=await fn({query});await db.exec('COMMIT');return r;}catch(e){await db.exec('ROLLBACK');throw e;}});tail=work.catch(()=>{});return work;},
     entity:async(type:string,id:string)=>{assert.ok(type==='general'||type==='work_order');return {id,sku:'verified-test-sku'};},audit:async()=>{},
     reserve:async()=>Number((await db.query<any>('INSERT INTO ww_ai_model_usage(status) VALUES(\'started\') RETURNING id')).rows[0].id),
@@ -23,7 +23,7 @@ async function fixture(){
     attach:async(providerId:string,observer:any)=>{observers.set(providerId,observer);let resolve!:()=>void;const done=new Promise<void>(r=>{resolve=r;});return {done,close:()=>{void observer.event({type:'session.closed',event_id:'end-'+providerId,reason:'close_requested',usage:{seconds:3}}).then(()=>observer.ended(true,'close_requested')).then(resolve);}};},
     closeProvider:async(providerId:string,onEvent:any)=>{recoveries++;await onEvent({type:'session.closed',event_id:'recovered-'+providerId,reason:'close_requested',usage:{seconds:4}});return true;}};
   const live=liveHandlers(deps),body=()=>({id:randomUUID(),evidenceId:randomUUID(),entityType:'general',entityId:'warehouse',sdp:offer,isTest:true,language:'en'});
-  return {db,live,body,observers,scheduled,messages,counts:()=>({creations,recoveries,executions}),fail:()=>{failCreate=true;},loseDb:()=>{losePersistence=true;},cleanup:()=>db.close()};
+  return {db,live,body,observers,scheduled,messages,counts:()=>({creations,recoveries,executions}),fail:()=>{failCreate=true;},loseDb:()=>{losePersistence=true;},loseWatchDb:()=>{loseWatchPersistence=true;},cleanup:()=>db.close()};
 }
 test('valid audio offer and provider-event normalization preserve source fragments',()=>{
   assert.equal(validOffer(offer),true);assert.equal(validOffer('bad'),false);assert.equal(validOffer(offer+'x'.repeat(64001)),false);
@@ -64,6 +64,14 @@ test('sideband loss and stale close use known-session recovery; final usage is n
 });
 test('database failure after provider creation cannot skip known-session closure',async()=>{
   const f=await fixture();try{f.loseDb();await assert.rejects(f.live.create(a,f.body()));assert.equal(f.counts().creations,1);assert.equal(f.counts().recoveries,1);}finally{await f.cleanup();}
+});
+test('database failure when a running sideband is lost cannot skip known-session closure',async()=>{
+  const f=await fixture();try{const s=await f.live.create(a,f.body());f.loseWatchDb();await f.observers.get(s.providerSessionId).ended(false,'sideband_lost');assert.equal(f.counts().recoveries,1);assert.equal(f.counts().creations,1);}finally{await f.cleanup();}
+});
+test('a full browser journal cannot consume the trusted finalization event slot',async()=>{
+  const f=await fixture();try{const s=await f.live.create(a,f.body());await f.db.query("INSERT INTO ww_ai_live_events(session_id,event_id,provenance,event_type,event_hash,payload) SELECT $1,'browser-'||n,'browser_relay','session.started','fixture','{}'::jsonb FROM generate_series(1,2500) n",[s.id]);
+    await f.observers.get(s.providerSessionId).event({type:'session.closed',event_id:'terminal',reason:'close_requested',usage:{seconds:5}});assert.equal((await f.live.status(a,s.id)).finalization,'confirmed');
+  }finally{await f.cleanup();}
 });
 test('ambiguous startup never automatically creates a replacement',async()=>{
   const f=await fixture();try{f.fail();const body=f.body();await assert.rejects(f.live.create(a,body));await assert.rejects(f.live.create(a,body));await assert.rejects(f.live.create(a,f.body()));assert.equal(f.counts().creations,1);}finally{await f.cleanup();}
