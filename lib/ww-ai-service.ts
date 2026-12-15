@@ -7,6 +7,7 @@ import { ApiError, ensure, text, uuid, digest, MAX_BYTES, CHUNK_BYTES, validMedi
 import { workOrder, opsRead } from './ww-ai-source';
 import { customerOrderContext } from './ww-ai-order-context';
 import {readShippingPreflight} from './ww-ai-shipping-context';
+import {shippingCopyAuthorizations} from './ww-ai-shipping-copy-service';
 import { aiConfigured, analyzeEvidence, transcribe, assistEmployee } from './ww-ai-model';
 import { isInventorySession, countCandidate, proposedStatus, observedTime } from './ww-ai-counts';
 
@@ -476,6 +477,12 @@ export async function handleAi(req:Request) {
     if(op==='health' && req.method==='GET')return json({release:'ww-ai-live-pilot-1',liveVoicePilot:{scope:'manager_read_only',maxConversationMs:120000,serverWatchdog:'best_effort'},inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
     if(op==='people' && req.method==='GET'){const people=await pool().query('SELECT id,name,"preferredLang" FROM "User" WHERE active ORDER BY name,id');return json({people:people.rows,signIn:'name-selection'});}
     if(op==='login' && req.method==='POST')return await login(req,await input(req));
+    if(op==='shipping-copy-redeem' && req.method==='GET'){
+      const ticket=(req.headers.get('authorization')||'').match(/^Bearer ([A-Za-z0-9_-]{1,5500}\.[A-Za-z0-9_-]{43})$/)?.[1]||'';
+      ensure(ticket,'shipping_copy_denied','Copy authorization required.',401);
+      const copies=shippingCopyAuthorizations({database:{query:(sql,args)=>pool().query(sql,args)},transaction:run=>transaction(c=>run({query:(sql,args)=>c.query(sql,args)})),secret:()=>process.env.SESSION_SECRET});
+      return json(await copies.redeem(ticket));
+    }
     if(op==='inventory-count-redeem' && req.method==='GET')return await redeemCountTicket(req);
     if(op==='inventory-count-push-redeem' && req.method==='GET')return await redeemCountPushTicket(req);
     if((op==='report'||op==='inventory-counts') && req.method==='GET' && req.headers.has('x-ww-ai-report')){
