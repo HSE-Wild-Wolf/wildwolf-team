@@ -43,7 +43,7 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
   const sourceCalls:string[]=[];
   let asrCalls=0,analysisCalls=0,failAnalysis=true,failAsr=false,orderCountReads=0,failOrderCount=false;
   let suppliedCustomerOrders:any=null,suppliedLiveArchive:any=null;
-  let completeDuringAnalysis:(()=>Promise<void>)|null=null;
+  let completeDuringAnalysis:(()=>Promise<void>)|null=null,closeDuringTranscription:(()=>Promise<void>)|null=null;
   const interpretation={language:'mixed',managementTranslation:'Two hundred bags; about three kilograms sorted out.',summary:'Test observation',employeeReply:'Guardado para revisión.',quantities:[{value:3,unit:'kg',sourceText:'about three kilos',kind:'sorted_weight',approximate:true,requiresConfirmation:true}],sortoutReasons:['too thin'],qualityConcerns:[],positiveFeedback:[],safetyConcern:false};
   const originalFetch=globalThis.fetch;
   globalThis.fetch=async(input,init)=>{
@@ -55,7 +55,7 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     }
     if(String(input).startsWith('https://api.openai.com/')){
       assert.equal(init?.method,'POST');
-      if(String(input).endsWith('audio/transcriptions')){asrCalls++;return failAsr?Response.json({error:{code:'credit_balance_exhausted'}},{status:429}):Response.json({text:'Terminamos two hundred bags. Separamos about three kilos.'});}
+      if(String(input).endsWith('audio/transcriptions')){asrCalls++;if(closeDuringTranscription){const finish=closeDuringTranscription;closeDuringTranscription=null;await finish();}return failAsr?Response.json({error:{code:'credit_balance_exhausted'}},{status:429}):Response.json({text:'Terminamos two hundred bags. Separamos about three kilos.'});}
       analysisCalls++;if(failAnalysis)return Response.json({error:{code:'insufficient_quota'}},{status:429});
       const payload=JSON.parse(String(init?.body));assert.equal(payload.store,false);
       if(payload.text?.format?.name==='wild_wolf_observation'){const context=JSON.parse(payload.input[0].content[0].text).verifiedContext;suppliedLiveArchive=context.liveConversation||null;if(suppliedLiveArchive){assert.equal(context.openWorkOrders,undefined);assert.equal(context.customerOrders,undefined);assert.match(payload.instructions,/archived Live conversation/);if(completeDuringAnalysis){const finish=completeDuringAnalysis;completeDuringAnalysis=null;await finish();}}}
@@ -181,6 +181,14 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     assert.equal(correctedArchive.responses.length,2);assert.equal(correctedArchive.responses[0].reply,historicalReply);
     assert.equal(correctedArchive.responses[1].reply,correctedReply);assert.notEqual(correctedArchive.fingerprint,pendingArchive.fingerprint);
     assert.equal(orderCountReads,orderReadCount);
+    // Initial upload ASR may finish after the server observes close; summarize the newer final history.
+    await db.query("UPDATE ww_ai_evidence SET transcript=null,processing_status='pending' WHERE id=$1",[audioId]);
+    await db.query("UPDATE ww_ai_live_sessions SET state='closing',finalization='unconfirmed',closed_at=null WHERE id=$1",[liveId]);
+    closeDuringTranscription=async()=>{await db.query("UPDATE ww_ai_live_sessions SET state='closed',finalization='confirmed',closed_at=now() WHERE id=$1",[liveId]);};
+    const postAsr=await (await call('process',{id:audioId},admin)).json();
+    assert.equal(postAsr.analysis.liveConversation.historyCoverage,'complete_for_recorded_delegations');
+    assert.equal(suppliedLiveArchive.finalization,'confirmed','history is reloaded after transcription latency');
+    assert.equal(postAsr.transcript,originalTranscript,'re-reading the original does not add backend speech');
 
     const question={id:randomUUID(),entityType:'work_order',entityId:'wo-a',message:'I need a label',isTest:true};
     assert.equal((await call('assist',question,admin)).status,200);const questionCalls=analysisCalls;

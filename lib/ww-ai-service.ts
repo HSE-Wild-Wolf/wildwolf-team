@@ -297,7 +297,7 @@ async function processEvidence(a:Actor,b:Record<string,unknown>) {
   const e=await evidenceRecord(b.id);
   ensure(e.upload_status==='uploaded','not_uploaded','Wait for upload completion / Espera a que termine la carga.',409);
   ensure(e.uploader_id===a.id || MANAGERS.includes(a.role),'processor','Only the uploader or a manager may retry processing / Solo quien cargó la evidencia o gerencia puede reintentar.',403);
-  const liveArchive=await liveEvidenceArchive((sql,args)=>pool().query(sql,args),e);
+  let liveArchive=await liveEvidenceArchive((sql,args)=>pool().query(sql,args),e);
   const refreshLiveArchive=!!liveArchive && e.analysis?.liveConversation?.fingerprint!==liveArchive.fingerprint;
   if(e.processing_status==='complete' && !e.processing_error && !refreshLiveArchive)return json({id:e.id,analysis:e.analysis,transcript:e.transcript,complete:true});
   ensure(aiConfigured(),'ai_not_configured','Transcription is not configured. The original is saved / La transcripción no está configurada. El original está guardado.',503);
@@ -307,7 +307,6 @@ async function processEvidence(a:Actor,b:Record<string,unknown>) {
   try{
     job=await reserveModelJob(a,'evidence',e.id);
     const deadline=Date.now()+48000;
-    const context=liveArchive?{liveConversation:liveArchiveModelContext(liveArchive)}:await modelContext(e.entity_type,e.entity_id,e.is_test);
     const frames=await pool().query('SELECT data FROM ww_ai_frames WHERE evidence_id=$1 ORDER BY seq',[e.id]);
     const images:string[]=frames.rows.map(r=>'data:image/jpeg;base64,'+r.data.toString('base64'));
     let original=e.transcript || e.note || '', warning:string|null=null;
@@ -322,6 +321,9 @@ async function processEvidence(a:Actor,b:Record<string,unknown>) {
       if(['image/jpeg','image/png','image/webp'].includes(e.mime_type))images.push('data:'+e.mime_type+';base64,'+(await originalBytes(e.id)).toString('base64'));
       else ensure(images.length,'image_format','The original photo is saved. This image format needs conversion for AI review / La foto original está guardada. Este formato requiere conversión para revisión de IA.',422);
     }
+    // Transcription can outlast provider closure; use the latest retained history before summarizing.
+    if(liveArchive)liveArchive=await liveEvidenceArchive((sql,args)=>pool().query(sql,args),e);
+    const context=liveArchive?{liveConversation:liveArchiveModelContext(liveArchive)}:await modelContext(e.entity_type,e.entity_id,e.is_test);
     const language=b.language==='es'?'es':b.language==='en'?'en':a.preferredLang==='ES'?'es':'en';
     const result=await analyzeEvidence({...context,capturedContext:e.context_snapshot,videoAudioWarning:warning},original,images,language,deadline);
     // Canonical backend history is server-owned metadata, never model-authored original speech.
