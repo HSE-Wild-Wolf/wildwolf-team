@@ -178,6 +178,20 @@ test('authenticated evidence lifecycle, isolation, retries, immutable originals 
     assert.equal(ticketResponse.status,200);const ticket=(await ticketResponse.json()).ticket;
     const redeemed=await (await call('inventory-count-redeem',undefined,'',{}, {authorization:'Bearer '+ticket})).json();
     assert.equal(redeemed.inventoryPosted,false);assert.equal(redeemed.records.length,1);assert.equal(redeemed.records[0].countId,countId+':1');
+    const pushBody={countId:countId+':1',confirmedQuantity:121,confirmCurrent:true};
+    assert.equal((await call('inventory-count-push-ticket',pushBody,employee)).status,403);
+    assert.equal((await call('inventory-count-push-ticket',pushBody,admin)).status,403);
+    await db.query('INSERT INTO "User" VALUES ($1,$2,$3,$4,$5,true)',['alec','Alec Townsend','ADMIN','EN',hash]);
+    const alec=(await call('login',{name:'Alec Townsend',pin:'8765'})).headers.get('set-cookie')!.split(';')[0];
+    assert.equal((await call('inventory-count-push-ticket',{...pushBody,confirmCurrent:false},alec)).status,400);
+    const pushResponse=await call('inventory-count-push-ticket',pushBody,alec);
+    assert.equal(pushResponse.status,200);
+    const pushTicket=(await pushResponse.json()).ticket;
+    const pushRedeem=await (await call('inventory-count-push-redeem',undefined,'',{}, {authorization:'Bearer '+pushTicket})).json();
+    assert.equal(pushRedeem.confirmedQuantity,121);assert.equal(pushRedeem.record.quantity,120);assert.equal(pushRedeem.confirmedBy,'Alec Townsend');assert.equal(pushRedeem.inventoryPosted,false);
+    assert.equal((await call('inventory-count-redeem',undefined,'',{}, {authorization:'Bearer '+pushTicket})).status,403);
+    assert.equal((await call('inventory-count-push-redeem',undefined,'',{}, {authorization:'Bearer '+ticket})).status,403);
+
     assert.equal((await call('inventory-count-redeem',undefined,'',{}, {authorization:'Bearer '+ticket.replace(/.$/,(x:string)=>x==='A'?'B':'A')})).status,403);
 
 

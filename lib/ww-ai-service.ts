@@ -18,7 +18,8 @@ function pool() {
 const COOKIE = 'ww_ai_session';
 const MANAGERS = ['ADMIN','MANAGER'];
 type Actor = {id:string; name:string; role:string; preferredLang:string};
-const safeActor = (u:Actor) => ({id:u.id,name:u.name,role:u.role,language:u.preferredLang});
+const canPushInventory=(u:Pick<Actor,'name'|'role'>)=>MANAGERS.includes(u.role)&&['chris','chris smith','alec townsend'].includes(u.name.trim().toLowerCase());
+const safeActor = (u:Actor) => ({id:u.id,name:u.name,role:u.role,language:u.preferredLang,canPushInventory:canPushInventory(u)});
 const sameSecret = (a:string,b:string) => !!a && a.length === b.length && timingSafeEqual(Buffer.from(a),Buffer.from(b));
 const json = (body:unknown,status=200,extra:Record<string,string>={}) => Response.json(body,{status,
   headers:{'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff',...extra}});
@@ -395,6 +396,38 @@ async function redeemCountTicket(req:Request){
   ensure(isInventorySession(e.entity_type,e.entity_id) && !e.is_test && e.upload_status==='uploaded' && e.processing_status==='complete' && (e.uploader_id===p.actorId||MANAGERS.includes(active.rows[0].role)),'ticket_denied','Evidence is not authorized for transfer.',403);
   return json({records:countRows(e),inventoryPosted:false});
 }
+async function issueCountPushTicket(a:Actor,b:Record<string,unknown>){
+  ensure(canPushInventory(a),'count_push_denied','Only Chris or Alec may push inventory corrections.',403);
+  ensure(b.confirmCurrent===true,'count_confirm','Confirm the current finished-goods total.');
+  const countId=text(b.countId,100);
+  const match=countId.match(/^([0-9a-f-]{36}):([1-9][0-9]*)$/i);
+  ensure(match && uuid(match[1]),'count_id','Invalid recorded count.');
+  const quantity=b.confirmedQuantity;
+  ensure(typeof quantity==='number'&&Number.isSafeInteger(quantity)&&quantity>=0,'count_quantity','Enter a whole finished-pack quantity.');
+  const e=await evidenceRecord(match[1]);
+  ensure(isInventorySession(e.entity_type,e.entity_id) && !e.is_test && e.upload_status==='uploaded' && e.processing_status==='complete','count_not_ready','Count is not ready.',409);
+  const record=countRows(e).find((r:{countId:string})=>r.countId===countId);
+  ensure(record && record.kind==='FG' && record.status==='PENDING' && record.scope==='FULL' && record.sourceId,'count_review_required','Resolve the SKU, unit and full count first.',409);
+  const at=new Date().toISOString();
+  const body=Buffer.from(JSON.stringify({scope:'count-push-only',evidenceId:e.id,countId,actorId:a.id,quantity,confirmedAtUtc:at,exp:Date.now()+2*60*1000})).toString('base64url');
+  await transaction(c=>audit(c,a,'count_push_confirmed',countId,{quantity,confirmedAtUtc:at,inventoryPosted:false}));
+  return json({ticket:body+'.'+countTicketSignature(body),expiresInSeconds:120,inventoryPosted:false});
+}
+async function redeemCountPushTicket(req:Request){
+  const token=(req.headers.get('authorization')||'').match(/^Bearer ([A-Za-z0-9_-]{1,2500}\.[A-Za-z0-9_-]{43})$/)?.[1]||'';
+  ensure(token,'ticket_denied','Count push authorization required.',401);
+  const [body,sig]=token.split('.');
+  ensure(sameSecret(sig,countTicketSignature(body)),'ticket_denied','Invalid count push authorization.',403);
+  let p;try{p=JSON.parse(Buffer.from(body,'base64url').toString('utf8'));}catch{throw new ApiError(403,'ticket_denied','Invalid count push authorization.');}
+  ensure(p?.scope==='count-push-only' && uuid(p.evidenceId) && typeof p.actorId==='string' && Number.isFinite(p.exp) && p.exp>Date.now() && p.exp<=Date.now()+2*60*1000 && Number.isSafeInteger(p.quantity) && p.quantity>=0 && typeof p.confirmedAtUtc==='string' && Number.isFinite(Date.parse(p.confirmedAtUtc)),'ticket_denied','Expired or invalid count push authorization.',403);
+  const active=await pool().query('SELECT id,name,role FROM "User" WHERE id=$1 AND active AND "pinHash" IS NOT NULL',[p.actorId]);
+  ensure(active.rows.length===1 && canPushInventory(active.rows[0]),'ticket_denied','Account is not authorized to push inventory.',403);
+  const e=await evidenceRecord(p.evidenceId);
+  ensure(isInventorySession(e.entity_type,e.entity_id) && !e.is_test && e.upload_status==='uploaded' && e.processing_status==='complete','ticket_denied','Evidence is not authorized for push.',403);
+  const record=countRows(e).find((r:{countId:string})=>r.countId===p.countId);
+  ensure(record && record.kind==='FG' && record.status==='PENDING' && record.scope==='FULL' && record.sourceId,'count_review_required','Resolve the SKU, unit and full count first.',409);
+  return json({record,confirmedQuantity:p.quantity,confirmedAtUtc:p.confirmedAtUtc,confirmedBy:active.rows[0].name,inventoryPosted:false});
+}
 async function exportInventoryCounts(a:Actor,url:URL){
   ensure(MANAGERS.includes(a.role),'manager','Manager access required / Se requiere acceso de gerencia.',403);
   const since=url.searchParams.get('since')||new Date(Date.now()-30*86400000).toISOString();
@@ -415,9 +448,10 @@ export async function handleAi(req:Request) {
   try {
     checkOrigin(req);
     const url=new URL(req.url), op=url.searchParams.get('op') || 'session';
-    if(op==='health' && req.method==='GET')return json({release:'ww-ai-voice-3-inventory',inventoryCountCapture:true,countReviewTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
+    if(op==='health' && req.method==='GET')return json({release:'ww-ai-voice-4-inventory',inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
     if(op==='login' && req.method==='POST')return await login(req,await input(req));
     if(op==='inventory-count-redeem' && req.method==='GET')return await redeemCountTicket(req);
+    if(op==='inventory-count-push-redeem' && req.method==='GET')return await redeemCountPushTicket(req);
     if((op==='report'||op==='inventory-counts') && req.method==='GET' && req.headers.has('x-ww-ai-report')){
       ensure(sameSecret(req.headers.get('x-ww-ai-report') || '',process.env.WW_AI_REPORT_SECRET || ''),'report_denied','Report access denied',403);
       const service={id:'ww-ai-report-service',name:'Wild Wolf AI report service',role:'MANAGER',preferredLang:'EN'};
@@ -444,6 +478,7 @@ export async function handleAi(req:Request) {
       const b=await input(req);
       ensure(b.actorId===undefined || b.actorId===a.id,'actor_changed','The employee changed. Sign in again / Cambió la persona. Inicia sesión otra vez.',403);
       if(op==='inventory-count-ticket')return await issueCountTicket(a,b);
+      if(op==='inventory-count-push-ticket')return await issueCountPushTicket(a,b);
       if(op==='manifest')return await manifest(a,b);
       if(op==='chunk')return await chunk(a,b);
       if(op==='finalize')return await finalize(a,b);
