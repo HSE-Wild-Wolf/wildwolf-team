@@ -25,7 +25,7 @@ export async function customerOrderContext(message:string,now=new Date()){
     if(p.date!==date || p.skuId!==null || p.counts.allOrders!==p.counts.notCancelledOrders+p.counts.cancelledOrders+p.counts.unknownStatusOrders ||
       p.statuses.reduce((sum,s)=>sum+s.orders,0)!==p.counts.allOrders || p.productsTruncated!==(p.productCount>100) || p.products.length!==Math.min(p.productCount,100) ||
       new Set(p.products.map(s=>s.sku_id)).size!==p.products.length ||
-      p.products.some(s=>s.all_orders>p.counts.allOrders || s.not_cancelled_orders>s.all_orders))return unavailable;
+      p.products.some(s=>s.all_orders>p.counts.allOrders || s.not_cancelled_orders>s.all_orders || s.not_cancelled_orders>p.counts.notCancelledOrders || s.all_orders-s.not_cancelled_orders>p.counts.cancelledOrders+p.counts.unknownStatusOrders))return unavailable;
     return p;
   }catch{return unavailable;}
 }
