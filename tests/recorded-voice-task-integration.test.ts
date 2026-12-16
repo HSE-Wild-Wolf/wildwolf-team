@@ -150,11 +150,12 @@ function page(options:PageOptions={}){
   department:strict({findMany:async(args:unknown)=>{events.push('departments');departmentQueries.push(structuredClone(args));if(options.optionError)throw options.optionError;return[{id:DEPT,name:'Department <raw>',private:'NEVER-RETURN'}];}})});
  const actualForm=evaluate('app/tasks/review/task-review-form.tsx',{react:React,'react/jsx-runtime':runtime,'@/lib/task-review-destination':typedDestination,'@/lib/recorded-voice-task-review-destination':voiceDestination,
   '@/lib/actions/task-source':{submitTaskSourceReviewAction:()=>assert.fail('No typed action on GET'),submitRecordedVoiceTaskSourceReviewAction:()=>assert.fail('No voice action on GET')},'./submission-receipt':{default:Receipt,__esModule:true}}).default as (props:Data)=>React.ReactElement;
+ const OriginalAudio=evaluate('app/tasks/voice-review/original-audio.tsx',{react:React,'react/jsx-runtime':runtime}).default as (props:Data)=>React.ReactElement;
  const Form=(props:Data)=>{forms.push(props);return React.createElement(actualForm,props);},redirect=(location:string):never=>{events.push('redirect:'+location);throw new Redirect(location);};
  const auth={MANAGER_ROLES:['ADMIN','MANAGER'],getCurrentUser:async()=>{events.push('current');return current;}};
  const exports=evaluate('app/tasks/voice-review/page.tsx',{'react/jsx-runtime':runtime,'next/link':{default:link,__esModule:true},'@/components/app-shell':{default:({children}:Data)=>React.createElement('main',null,children as React.ReactNode),__esModule:true},
   '@/lib/auth':auth,'next/navigation':{redirect},'@/lib/db':{db},'@/lib/recorded-voice-task-review-destination':voiceDestination,'@/lib/recorded-voice-task-review-native':{loadNativeRecordedVoiceTaskReview:async(id:unknown)=>{events.push('voice-source');assert.equal(id,ID);if(options.sourceError)throw options.sourceError;return Object.hasOwn(options,'source')?options.source:voice();}},
-  '@/lib/recorded-voice-task-submission-reference':voiceReferences,'@/lib/task-submission-receipt':receipts,'../review/submission-receipt':{default:Receipt,__esModule:true},'../review/task-review-form':{default:Form,__esModule:true}});
+  '@/lib/recorded-voice-task-submission-reference':voiceReferences,'@/lib/task-submission-receipt':receipts,'../review/submission-receipt':{default:Receipt,__esModule:true},'../review/task-review-form':{default:Form,__esModule:true},'./original-audio':{default:OriginalAudio,__esModule:true}});
  const Page=exports.default as (props:{searchParams:Promise<Data>})=>Promise<React.ReactNode>;
  return{events,reads,peopleQueries,departmentQueries,forms,db,auth,redirect,get forbidden(){return forbidden;},load:(query:Data={source:ID})=>Page({searchParams:Promise.resolve(query)}),async render(query:Data={source:ID}){return renderToStaticMarkup(await Page({searchParams:Promise.resolve(query)}));}};
 }
@@ -193,6 +194,7 @@ test('voice initial page renders exact escaped machine ASR/audio reference separ
   assert.ok(html.includes(preferredLang==='ES'?'Transcripción original guardada':'Saved original transcript'));assert.match(html,/Exact ASR &lt;script&gt;untrusted\(\)&lt;\/script&gt; &amp; español/);assert.match(html,/puede contener errores|may contain errors/);
   assert.ok(html.includes(EVIDENCE));assert.ok(html.includes(sha('synthetic previously retained original')));assert.match(html,/audio\/wav/);
   assert.match(html,/<input[^>]*name="title"[^>]*value=""/);assert.match(html,/<textarea[^>]*name="details"[^>]*><\/textarea>/);assert.match(html,/<option value="" disabled="" selected=""/);
+  assert.ok(html.includes(preferredLang==='ES'?'Cargar la grabación original guardada':'Load saved original recording'));
   assert.doesNotMatch(html,/<audio|<video|op=media|<script>|NEVER-RETURN|sourceHash|sessionHash/);assert.equal(f.forbidden,0);
  }
 });

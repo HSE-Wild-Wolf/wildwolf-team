@@ -1,6 +1,7 @@
 import {z} from 'zod';
 import {createHash} from 'node:crypto';
-import {ApiError,ensure,MAX_BYTES,validMedia} from './ww-ai-rules';
+import {ApiError,ensure,MAX_BYTES} from './ww-ai-rules';
+import {assembleVerifiedOriginalAudio} from './ww-ai-original-audio';
 import {copyRoute,copyRouteSchema,type CopyRoute} from './ww-ai-copy-action';
 
 const TTL=180000,VERSION=1;
@@ -40,14 +41,6 @@ function binding(value:unknown):VoiceRequestBinding{
 const bindingHash=(b:VoiceRequestBinding)=>hash(JSON.stringify(b));
 function identity(value:VoiceRequestIdentity){
  const parsed=identitySchema.safeParse(value);ensure(parsed.success,'voice_request_identity','Invalid voice request identity.',400);return parsed.data;
-}
-function audioContainer(bytes:Buffer,mime:string){
- const start=bytes.subarray(0,16).toString('latin1');
- if(/\/(?:x-)?wav$/.test(mime))return start.startsWith('RIFF')&&start.slice(8,12)==='WAVE';
- if(/\/(?:mp4|x-m4a)$/.test(mime))return start.slice(4,8)==='ftyp';
- if(mime==='audio/webm')return bytes.subarray(0,4).equals(Buffer.from([26,69,223,163]));
- if(mime==='audio/ogg')return start.startsWith('OggS');
- return mime==='audio/mpeg'&&(start.startsWith('ID3')||bytes[0]===255&&(bytes[1]&224)===224);
 }
 const audioName=(mime:string)=>/mp4|m4a/.test(mime)?'voice.mp4':/wav/.test(mime)?'voice.wav':/mpeg/.test(mime)?'voice.mp3':/ogg/.test(mime)?'voice.ogg':'voice.webm';
 
@@ -126,8 +119,8 @@ export function voiceRequests(deps:Dependencies){
    'voice_request_audio','A finalized original audio recording is required.',409);
   const chunks=(await db.query('SELECT seq,data FROM ww_ai_chunks WHERE evidence_id=$1 ORDER BY seq',[b.evidenceId])).rows;
   ensure(chunks.length>0&&chunks.every((row,i)=>row.seq===i&&row.data instanceof Uint8Array),'voice_request_audio','Original audio is incomplete.',409);
-  const bytes=Buffer.concat(chunks.map(row=>Buffer.from(row.data)));
-  ensure(bytes.length===e.byte_length&&hash(bytes)===e.sha256&&validMedia('audio',e.mime_type,bytes)&&audioContainer(bytes,e.mime_type),'voice_request_audio','Original audio checksum or format could not be verified.',409);
+  const bytes=assembleVerifiedOriginalAudio({mimeType:e.mime_type,byteLength:e.byte_length,sha256:e.sha256},chunks);
+  ensure(bytes,'voice_request_audio','Original audio checksum or format could not be verified.',409);
   return {bytes,mime:e.mime_type as string,sourceHash:e.sha256 as string};
  }
  async function finish(value:VoiceRequestIdentity,deadline:number):Promise<VoiceRequestTranscript>{

@@ -12,6 +12,7 @@ import {
 } from "@/lib/task-submission-receipt";
 import SubmissionReceipt from "../review/submission-receipt";
 import TaskReviewForm from "../review/task-review-form";
+import OriginalAudio from "./original-audio";
 
 export default async function RecordedVoiceTaskReviewPage({
   searchParams,
@@ -65,6 +66,10 @@ export default async function RecordedVoiceTaskReviewPage({
         <div><dt>{es ? "Bytes guardados" : "Saved bytes"}</dt><dd>{review.source.originalAudio.byteLength}</dd></div>
       </dl>
     </details>
+    <OriginalAudio key={JSON.stringify([reference.actorId, reference.chatRequestId, review.source.originalAudio.evidenceId, review.source.originalAudio.sha256])}
+      actorId={reference.actorId} sourceId={reference.chatRequestId}
+      evidenceId={review.source.originalAudio.evidenceId} mimeType={review.source.originalAudio.mimeType}
+      byteLength={review.source.originalAudio.byteLength} sha256={review.source.originalAudio.sha256} language={language}/>
   </section>;
   if (submission.kind === "submitted") return <AppShell>
     {heading}{original}<SubmissionReceipt receipt={submission.receipt} language={language}/>{statusLink}
