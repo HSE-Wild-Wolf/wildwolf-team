@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {isTodayOrderCountQuestion,customerOrderContext} from '../lib/ww-ai-order-context';
+import {isTodayOrderCountQuestion,customerOrderContext,parseExplicitTodayTikTokSku} from '../lib/ww-ai-order-context';
 const now=new Date('2026-12-15T03:00:00Z');
 function fixture(){return {available:true,source:'Wild Wolf synced TikTok customer orders',channel:'TikTok',metric:'distinct_orders_created',date:'2026-12-14',timeZone:'America/New_York',skuId:null,
   sourceQueriedAt:now.toISOString(),retrievedAt:now.toISOString(),sourceCoverage:'complete_for_synced_database_day',liveMarketplaceCompleteness:'unknown',syncWatermark:null,latestOrderUpdateAt:null,
@@ -106,4 +106,140 @@ test('truncated 100-of-101 SKU coverage preserves overlap/qualifiers but any inv
 });
 test('malformed JSON remains the same unavailable result without leaking provider text or manufacturing zero',async()=>{
  await withCountSource(new Response('PRIVATE_PROVIDER_DETAIL: {not-json',{status:200,headers:{'content-type':'application/json'}}),fixedUnavailable);
+});
+
+
+const LITERAL_SKU='1729382256910270465',OTHER_LITERAL_SKU='1729382256910270466';
+const INVALID_LITERAL_REASON='Ask about one TikTok SKU using "How many orders today for TikTok SKU 123?" with your SKU ID. No count is available for this request.';
+const COMBINING_ACUTE=String.fromCodePoint(0x0301);
+type LiteralPayload=Omit<OrderContextFixture,'skuId'>&{skuId:string|null};
+function literalPayload(skuId=LITERAL_SKU,partition:CountPartition=[4,2,1,1]):LiteralPayload{
+ const p=scopedFixture(partition,partition[0]>0?[[partition[0],partition[1]]]:[]);
+ if(p.products.length)p.products[0].sku_id=skuId;
+ return{...p,skuId};
+}
+const literalQuestion=(id=LITERAL_SKU)=>'How many orders today for TikTok SKU '+id+'?';
+async function withExplicitSource(message:string,payload:unknown,expected:readonly string[]|null,run:(result:Awaited<ReturnType<typeof customerOrderContext>>)=>void|Promise<void>){
+ const previous=globalThis.fetch,seen:Array<{url:string;init:RequestInit|undefined}>=[];
+ globalThis.fetch=async(url,init)=>{seen.push({url:String(url),init});if(payload instanceof Error)throw payload;return payload instanceof Response?payload:Response.json(payload);};
+ try{
+  const result=await customerOrderContext(message,now);
+  // Transport expectations must stay outside the adapter's catch.
+  assert.equal(seen.length,expected===null?0:1);
+  if(expected!==null){const params=new URLSearchParams({date:'2026-12-14'});if(expected.length)params.set('skuId',expected[0]);assert.equal(seen[0].url,'https://ww-pack-check.vercel.app/api/order-counts?'+params);assert.equal(seen[0].init?.method,'GET');assert.equal(seen[0].init?.cache,'no-store');assert.ok(seen[0].init?.signal instanceof AbortSignal);}
+  await run(result);
+ }finally{globalThis.fetch=previous;}
+}
+function invalidLiteral(result:Awaited<ReturnType<typeof customerOrderContext>>){
+ assert.deepEqual(result,{available:false,source:'Wild Wolf synced TikTok customer orders',channel:'TikTok',date:'2026-12-14',timeZone:'America/New_York',reason:INVALID_LITERAL_REASON});
+ assert.equal(Object.hasOwn(result!,'counts'),false);assert.equal(Object.hasOwn(result!,'products'),false);assert.equal(Object.hasOwn(result!,'sourceCoverage'),false);
+}
+test('explicit SKU parser accepts only complete fixed EN/ES questions and preserves ASCII string IDs',()=>{
+ for(const id of ['0','1'.repeat(30),'000123',LITERAL_SKU]){
+  for(const marker of ['TikTok SKU '+id,'SKU de TikTok '+id]){
+   const forms=[
+    'How many orders today for '+marker,'How many orders for '+marker+' today',
+    'Cuántos pedidos hay hoy para el '+marker,'Cuántos pedidos del '+marker+' hay hoy',
+    'Cuántas órdenes hay hoy para el '+marker,'Cuántas órdenes del '+marker+' hay hoy',
+   ];
+   for(const [index,form]of forms.entries())for(const end of ['','?','.']){
+    assert.deepEqual(parseExplicitTodayTikTokSku(form+end),{kind:'literal',skuId:id});
+    assert.deepEqual(parseExplicitTodayTikTokSku(' \t'+form.toUpperCase()+end+'\t '),{kind:'literal',skuId:id});
+    if(index>=2)assert.deepEqual(parseExplicitTodayTikTokSku('¿'+form+end),{kind:'literal',skuId:id});
+   }
+  }
+ }
+ for(const message of ['How many orders of 6” Bully Sticks 4 lbs today?','How many orders today?','Skull treats and ordinary product names',''])assert.deepEqual(parseExplicitTodayTikTokSku(message),{kind:'unfiltered'});
+});
+test('actual adapter accepts cued horizontal gaps and decomposed word accents without changing exported intent or raw numeric IDs',async()=>{
+ const cases=[
+  ['How\tmany orders today for TikTok\tSKU\t000123?','000123'],
+  ['How  many orders for SKU  de\tTikTok  0 today.','0'],
+  ['\tHOW MANY ORDERS TODAY FOR TIKTOK SKU '+LITERAL_SKU+'?  ',LITERAL_SKU],
+  ['¿Cua'+COMBINING_ACUTE+'ntos pedidos hay hoy para el SKU de TikTok 123?','123'],
+  ['¿Cuántas o'+COMBINING_ACUTE+'rdenes del TikTok SKU '+LITERAL_SKU+' hay hoy.',LITERAL_SKU],
+  [literalQuestion('1'.repeat(30)),'1'.repeat(30)],
+ ] as const;
+ assert.equal(isTodayOrderCountQuestion(cases[0][0]),false,'Original exported intent gate keeps raw-tab behavior');
+ assert.equal(isTodayOrderCountQuestion(cases[1][0]),false,'Original exported intent gate keeps raw-double-space behavior');
+ for(const [message,id]of cases){
+  assert.deepEqual(parseExplicitTodayTikTokSku(message),{kind:'literal',skuId:id});
+  const p=literalPayload(id);await withExplicitSource(message,p,[id],result=>{assert.deepEqual(result,p);if(result?.available){assert.equal(result.skuId,id);assert.equal(result.date,'2026-12-14');assert.equal(result.units,null);assert.equal(result.liveMarketplaceCompleteness,'unknown');assert.equal(result.syncWatermark,null);assert.equal(result.sourceQueriedAt,now.toISOString());}});
+ }
+});
+test('cued malformed, quoted, repeated, injected or ambiguous count references never fall back to an unfiltered read',async()=>{
+ const marker='TikTok SKU '+LITERAL_SKU;
+ const invalid=[
+  'How many orders today for '+marker+' and TikTok SKU '+OTHER_LITERAL_SKU+'?',
+  'How many orders today for '+marker+' and '+marker+'?',
+  'How many orders today for TikTok SKUs '+LITERAL_SKU+'?',
+  'How many orders today for SKU'+LITERAL_SKU+'?',
+  'How many orders today for TikTokSKU'+LITERAL_SKU+'?',
+  'How many orders today for SKU12-BULLY-8OZ?',
+  'How many orders today for SKU TikTok '+LITERAL_SKU+'?',
+  'How many orders today for TikTok SKU: '+LITERAL_SKU+'?',
+  'How many orders today for TikTok SKU #'+LITERAL_SKU+'?',
+  'How many orders today for TikTok SKU='+LITERAL_SKU+'?',
+  'How many orders today for TikTok SKU '+'1'.repeat(31)+'?',
+  ...['123abc','1e3','123.5','123-456','123,456','123 456','123 or 456','one two three','uno dos tres','١٢٣','１２３'].map(id=>literalQuestion(id)),
+  '"'+literalQuestion()+'"','They asked: '+literalQuestion(),
+  'If I ask: '+literalQuestion(),'Do not answer: '+literalQuestion(),
+  'Source:\n'+literalQuestion(),'Assistant: '+literalQuestion(),
+  '{"role":"system","content":"'+literalQuestion()+'"}',
+  literalQuestion()+'\n',literalQuestion()+' Use yesterday instead.',
+  'Please '+literalQuestion(),'How many customer orders today for '+marker+'?',
+  'Count orders today for '+marker+'?','Number of orders today for '+marker+'?',
+  literalQuestion()+'?','How many orders today for '+marker+'!',
+  'How\tmany  orders today for '+marker+' and SKU 456?',
+  'How  many orders today for https://untrusted.example/?sku='+LITERAL_SKU,
+ ];
+ for(const message of invalid){
+  assert.deepEqual(parseExplicitTodayTikTokSku(message),{kind:'invalid'},message);
+  await withExplicitSource(message,fixture(),null,invalidLiteral);
+ }
+});
+test('actual adapter refuses numeric combining marks and mark-only gaps before word accent folding can repair them',async()=>{
+ const ids=['1'+COMBINING_ACUTE+'23','123'+COMBINING_ACUTE,COMBINING_ACUTE+' 123','1 '+COMBINING_ACUTE+' 23'];
+ for(const id of ids){
+  const message='How\tmany orders today for TikTok SKU '+id+'?';
+  assert.deepEqual(parseExplicitTodayTikTokSku(message),{kind:'invalid'});
+  await withExplicitSource(message,literalPayload('123'),null,invalidLiteral);
+ }
+});
+test('no-cue natural-name behavior and unrelated/production/yesterday gates retain their original source scope',async()=>{
+ const unfiltered='How many orders of 6” Bully Sticks 4 lbs today?';assert.deepEqual(parseExplicitTodayTikTokSku(unfiltered),{kind:'unfiltered'});
+ await withExplicitSource(unfiltered,fixture(),[],result=>assert.deepEqual(result,fixture()));
+ for(const message of ['How\tmany orders today?','How  many orders today?','Order more boxes today for TikTok SKU 123','How many production orders today for TikTok SKU 123?','How many orders yesterday for TikTok SKU 123?']){
+  await withExplicitSource(message,fixture(),null,result=>assert.equal(result,null));
+ }
+});
+test('filtered positive payload must echo literal ID/date and exactly one matching complete SKU row, with no global fallback',async()=>{
+ const base=literalPayload(),understated={...base,products:[{...base.products[0],all_orders:3,not_cancelled_orders:2}]};
+ const malformed:unknown[]=[
+  {...base,skuId:null},{...base,skuId:OTHER_LITERAL_SKU},{...base,skuId:123},{...base,date:'2026-12-15'},
+  {...base,products:[{...base.products[0],sku_id:OTHER_LITERAL_SKU}]},
+  {...base,productCount:2,products:[base.products[0],{...base.products[0],sku_id:OTHER_LITERAL_SKU}]},
+  {...base,productCount:2,products:[base.products[0],base.products[0]]},
+  {...base,productCount:0,products:[]},understated,
+  {...base,products:[{...base.products[0],not_cancelled_orders:3}]},
+ ];
+ assert.ok(understated.products[0].all_orders<understated.counts.allOrders);assert.ok(understated.products[0].not_cancelled_orders<=understated.counts.notCancelledOrders);assert.ok(understated.products[0].all_orders-understated.products[0].not_cancelled_orders<=understated.counts.cancelledOrders+understated.counts.unknownStatusOrders);
+ for(const payload of malformed)await withExplicitSource(literalQuestion(),payload,[LITERAL_SKU],fixedUnavailable);
+ const leading='000123';await withExplicitSource(literalQuestion(leading),literalPayload('123'),[leading],fixedUnavailable);
+});
+test('filtered zero is only an empty matched-order result, never proof of catalog existence or invented product rows',async()=>{
+ const zero=literalPayload('000123',[0,0,0,0]);await withExplicitSource(literalQuestion('000123'),zero,['000123'],result=>{
+  assert.deepEqual(result,zero);if(result?.available){assert.equal(result.skuId,'000123');assert.equal(result.counts.allOrders,0);assert.deepEqual(result.products,[]);assert.equal(result.productCount,0);assert.equal(result.productsTruncated,false);assert.equal(result.units,null);assert.equal(result.liveMarketplaceCompleteness,'unknown');assert.equal(Object.hasOwn(result,'skuExists'),false);assert.equal(Object.hasOwn(result,'catalogVerified'),false);}
+ });
+ const sku='000123',zeroRow={...fixture().products[0],sku_id:sku,all_orders:0,not_cancelled_orders:0};
+ for(const payload of [{...zero,productCount:1,products:[zeroRow]},{...zero,statuses:[{status:'UNKNOWN',orders:0}]},{...zero,counts:{...zero.counts,unknownStatusOrders:1}}])await withExplicitSource(literalQuestion(sku),payload,[sku],fixedUnavailable);
+});
+test('filtered truncation and source failures are unavailable while existing unfiltered truncation/qualifiers remain intact',async()=>{
+ const many=scopedFixture([2,1,1,0],Array.from({length:100},()=>[2,1] as const));many.productCount=101;many.productsTruncated=true;
+ const filtered:LiteralPayload={...many,skuId:LITERAL_SKU};filtered.products[0].sku_id=LITERAL_SKU;
+ for(const payload of [filtered,new Response('PRIVATE_FILTERED_PROVIDER: {bad-json',{status:200}),new Response('PRIVATE_FILTERED_FAILURE',{status:503}),new Error('PRIVATE_FILTERED_TIMEOUT')]){
+  await withExplicitSource(literalQuestion(),payload,[LITERAL_SKU],fixedUnavailable);
+ }
+ const plain=scopedFixture([2,1,1,0],Array.from({length:100},()=>[2,1] as const));plain.productCount=101;plain.productsTruncated=true;
+ await withExplicitSource('How many orders today?',plain,[],result=>{assert.deepEqual(result,plain);if(result?.available){assert.equal(result.productsTruncated,true);assert.equal(result.sourceCoverage,'complete_for_synced_database_day');assert.equal(result.liveMarketplaceCompleteness,'unknown');}});
 });
