@@ -478,6 +478,31 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
       });
       return json({reply,inventoryPosted:false,shippingPreflights:[]});
     }
+    const todayTotalQuestion=!/[\r\n]/.test(message)&&/^(?:how many (?:tiktok )?orders(?: in total)? today|¿?(?:cuantos pedidos|cuantas ordenes)(?: de tiktok)? (?:hay|tenemos)(?: en total)? hoy)[?.]?$/.test(message.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim());
+    if(todayTotalQuestion){
+      const customerOrders=await customerOrderContext(message),es=language==='es';
+      let reply=es
+        ? 'No se pudo verificar el total de pedidos de TikTok sin filtrar por producto en la base sincronizada. No hay un conteo verificado; esto no significa cero.'
+        : 'The unfiltered synced TikTok order total could not be verified. No verified count is available; this is not zero.';
+      if(customerOrders?.available&&customerOrders.skuId===null){
+        const p=customerOrders,n=p.counts;
+        if(n.allOrders===0){
+          reply=es
+            ? 'Total de pedidos de TikTok (sin filtrar por producto): 0 pedidos distintos de clientes creados el '+p.date+' ('+p.timeZone+') en la base sincronizada. El total incluye los pedidos cancelados y sin estado registrado; todos los grupos de estado tienen cero pedidos. Fuente consultada: '+p.sourceQueriedAt+'. No está verificada la cobertura actual de la sincronización. No se proporcionan cantidades de unidades.'
+            : 'TikTok order total (no product filter): 0 distinct synced customer orders created on '+p.date+' ('+p.timeZone+'). The total includes cancelled orders and orders without a recorded status; all status buckets are zero. Source checked at '+p.sourceQueriedAt+'. Current marketplace sync completeness is unverified. Unit counts are not supplied.';
+        }else{
+          reply=es
+            ? 'Total de pedidos de TikTok (sin filtrar por producto): '+n.allOrders+' pedidos distintos de clientes creados el '+p.date+' ('+p.timeZone+') en la base sincronizada. '+n.notCancelledOrders+' tienen un estado registrado distinto de CANCELLED; '+n.cancelledOrders+' están cancelados y '+n.unknownStatusOrders+' no tienen estado registrado. El total incluye los cancelados y los que no tienen estado registrado. Fuente consultada: '+p.sourceQueriedAt+'. No está verificado que la sincronización incluya todos los pedidos actuales de TikTok. Son pedidos, no unidades.'
+            : 'TikTok order total (no product filter): '+n.allOrders+' distinct synced customer orders created on '+p.date+' ('+p.timeZone+'). '+n.notCancelledOrders+' have a recorded status other than CANCELLED; '+n.cancelledOrders+' are cancelled and '+n.unknownStatusOrders+' have no recorded status. The total includes cancelled orders and orders without a recorded status. Source checked at '+p.sourceQueriedAt+'. Current marketplace sync completeness is unverified. These are orders, not units.';
+        }
+      }
+      await transaction(async c=>{
+        await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,reply]);
+        await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({deterministicTodayTotal:true,providerCalls:0})]);
+        await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,customerOrders,shippingPreflights:[],answerMode:'today_total_counts'});
+      });
+      return json({reply,inventoryPosted:false,shippingPreflights:[]});
+    }
     const copyCandidate=copyIntentCandidate(message)||voice&&!!caller.voiceSource?.targetOrderId;
     if(voice&&(!enabled||!dispatchEnabled||!claimed.dispatchAuthority)&&copyCandidate){
       const plan=await classifyCurrentCopyRequest(message,language,deadline,{spokenDigits:true});
