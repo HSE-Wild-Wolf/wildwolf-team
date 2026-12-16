@@ -5,7 +5,7 @@ import { liveEvidenceArchive, liveArchiveModelContext } from './ww-ai-live-evide
 import { Pool, type PoolClient } from 'pg';
 import { ApiError, ensure, text, uuid, digest, MAX_BYTES, CHUNK_BYTES, validMedia, sortoutMeasurement, disposition, byteRange, easternDay } from './ww-ai-rules';
 import { workOrder, opsRead } from './ww-ai-source';
-import { customerOrderContext, parseExplicitTodayTikTokSku } from './ww-ai-order-context';
+import { customerOrderContext, parseExplicitTodayTikTokSku, isTodayOrderCountQuestion } from './ww-ai-order-context';
 import {readShippingPreflight} from './ww-ai-shipping-context';
 import {shippingCopyAuthorizations} from './ww-ai-shipping-copy-service';
 import {copyActions,copyRoute,copyReply,readCopyPrinters} from './ww-ai-copy-action';
@@ -500,6 +500,22 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
         await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,reply]);
         await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({deterministicTodayTotal:true,providerCalls:0})]);
         await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,customerOrders,shippingPreflights:[],answerMode:'today_total_counts'});
+      });
+      return json({reply,inventoryPosted:false,shippingPreflights:[]});
+    }
+    const productQuestion=literalSku.kind==='unfiltered'&&isTodayOrderCountQuestion(message)&&!/[\r\n]/.test(message)
+      ? /^(?:how many orders (?:of|for) (.+) today|¿?(?:cu[aá]ntos pedidos|cu[aá]ntas [oó]rdenes) de (.+) hay hoy)[?.]?$/i.exec(message.trim()):null;
+    const opaqueProduct=productQuestion?.[1]??productQuestion?.[2];
+    if(typeof opaqueProduct==='string'&&opaqueProduct.length>=1&&opaqueProduct.length<=200&&/\p{L}/u.test(opaqueProduct)&&
+      opaqueProduct===opaqueProduct.trim()&&!/[\u0000-\u001f\u007f-\u009f]/.test(opaqueProduct)&&!/[^\S ]/.test(opaqueProduct)&&
+      !/  /.test(opaqueProduct)&&!/[?¿]/.test(opaqueProduct)){
+      const reply=language==='es'
+        ? 'No puedo verificar un conteo por nombre de producto con la fuente actual. Pregunta por un SKU exacto de TikTok, por ejemplo: "¿Cuántos pedidos hay hoy para el TikTok SKU 123?" Sustituye 123 por ese ID de SKU. No hay un conteo verificado para esta solicitud.'
+        : 'I can’t verify a product-name count from the current source. Ask about one exact TikTok SKU, for example: "How many orders today for TikTok SKU 123?" Replace 123 with that SKU ID. No verified count is available for this request.';
+      await transaction(async c=>{
+        await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,reply]);
+        await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({deterministicProductClarification:true,providerCalls:0})]);
+        await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,customerOrders:null,shippingPreflights:[],answerMode:'product_name_clarification'});
       });
       return json({reply,inventoryPosted:false,shippingPreflights:[]});
     }
