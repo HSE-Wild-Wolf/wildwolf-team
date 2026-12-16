@@ -2,6 +2,10 @@ import { createHash } from "node:crypto";
 import { types } from "node:util";
 import { canonicalTaskReviewId } from "./task-review";
 import type { TaskReview } from "./task-review";
+import type { RecordedVoiceTaskReview } from "./recorded-voice-task-review";
+import { parseRecordedVoiceTaskSubmissionReference } from "./recorded-voice-task-submission-reference";
+
+export type TaskSubmissionReview = TaskReview | RecordedVoiceTaskReview;
 
 export type TaskSubmissionReceipt = Readonly<{
   title: string;
@@ -87,14 +91,28 @@ export function parseTaskSubmissionReference(
   }
 }
 
+function parseSubmissionReference(value: unknown): ReturnType<typeof parseTaskSubmissionReference> {
+  try {
+    if (value === null || typeof value !== "object" || types.isProxy(value) ||
+      Object.getPrototypeOf(value) !== Object.prototype) return null;
+    const kind = Object.getOwnPropertyDescriptor(value, "kind");
+    if (!kind || !Object.hasOwn(kind, "value")) return null;
+    if (kind.value === "task_review") return parseTaskSubmissionReference(value);
+    if (kind.value === "recorded_voice_task_review") return parseRecordedVoiceTaskSubmissionReference(value);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Saved fields only, after native source eligibility. Null means no CURRENT
  * association, never permission to resend. Recorded status/time prove no delivery,
  * physical completion or completer; cleared target IDs prove no historical target.
  */
-export function buildTaskSubmissionReceipt(review: TaskReview, row: unknown): TaskSubmissionResult {
+export function buildTaskSubmissionReceipt(review: TaskSubmissionReview, row: unknown): TaskSubmissionResult {
   try {
-    const reference = parseTaskSubmissionReference(review);
+    const reference = parseSubmissionReference(review);
     if (!reference) return TASK_SUBMISSION_UNAVAILABLE;
     if (row === null) return TASK_SUBMISSION_UNSUBMITTED;
     const saved = dataRecord(row, Object.keys(TASK_SUBMISSION_SELECT));

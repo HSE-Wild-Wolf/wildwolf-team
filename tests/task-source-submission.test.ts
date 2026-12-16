@@ -6,6 +6,7 @@ import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
 import {buildTaskReview,type TaskReview} from '../lib/task-review';
 import * as receipts from '../lib/task-submission-receipt';
+import * as voiceReferences from '../lib/recorded-voice-task-submission-reference';
 import type {TaskSourceSubmissionResult} from '../lib/task-source-submission';
 
 type Data=Record<string,unknown>;
@@ -56,7 +57,7 @@ function fixture(options:Options={}){
  });
  const exports=evaluate({'server-only':{},'node:util':from('node:util'),'next/cache':{revalidatePath:(path:string)=>{events.push('cache:'+path);caches.push(path);if(options.cacheError)throw Error('Synthetic cache error');}},'@/lib/db':{db},
   '@/lib/push':{sendLocalizedPushToUsers:async(ids:unknown,messages:unknown)=>{events.push('push');assert.notEqual(store.row,null,'Notification must follow committed association');pushes.push({ids,messages});if(options.pushError)throw options.pushError;}},
-  './task-review-native':{loadNativeTaskReview:async(id:unknown)=>{events.push('source');return options.source?options.source(id):review();}},'./task-submission-receipt':receipts});
+  './task-review-native':{loadNativeTaskReview:async(id:unknown)=>{events.push('source');return options.source?options.source(id):review();}},'./recorded-voice-task-review-native':{loadNativeRecordedVoiceTaskReview:async()=>assert.fail('Typed entry must not invoke voice source')},'./recorded-voice-task-submission-reference':voiceReferences,'./task-submission-receipt':receipts});
  return {submit:exports.submitNativeTaskSource as (id:unknown,value:unknown)=>Promise<TaskSourceSubmissionResult>,exports,store,events,reads,creates,personReads,departmentReads,memberReads,pushes,caches,get forbidden(){return forbidden;}};
 }
 function noCreate(f:ReturnType<typeof fixture>){assert.equal(f.creates.length,0);assert.equal(f.pushes.length,0);assert.deepEqual(f.caches,[]);assert.equal(f.forbidden,0);}
@@ -67,7 +68,7 @@ globalThis.fetch=async()=>{network++;throw Error('No network in source Task subm
 after(()=>{globalThis.fetch=originalFetch;assert.equal(network,0);});
 
 test('module initializes without DB/auth effects and exports only its async service',()=>{
- const f=fixture();assert.deepEqual(f.events,[]);assert.deepEqual(Object.keys(f.exports),['submitNativeTaskSource']);
+ const f=fixture();assert.deepEqual(f.events,[]);assert.deepEqual(Object.keys(f.exports).sort(),['submitNativeTaskSource','submitNativeRecordedVoiceTaskSource'].sort());assert.equal((f.exports.submitNativeRecordedVoiceTaskSource as (id:unknown,value:unknown)=>Promise<unknown>).constructor.name,'AsyncFunction');
  assert.equal(f.submit.constructor.name,'AsyncFunction');assert.equal(f.forbidden,0);
 });
 test('fresh source/auth is awaited first and auth failures propagate without touching input or Task',async()=>{

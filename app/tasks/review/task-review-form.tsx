@@ -2,13 +2,16 @@
 
 import { useEffect, useRef, useState, useTransition } from "react";
 import type { FormEvent } from "react";
-import { submitTaskSourceReviewAction } from "@/lib/actions/task-source";
+import { submitTaskSourceReviewAction, submitRecordedVoiceTaskSourceReviewAction } from "@/lib/actions/task-source";
 import { canonicalTaskReviewDestination } from "@/lib/task-review-destination";
+import { canonicalRecordedVoiceTaskReviewDestination } from "@/lib/recorded-voice-task-review-destination";
 import type { TaskSubmissionReceipt } from "@/lib/task-submission-receipt";
 import type { TaskSourceSubmissionCode } from "@/lib/task-source-submission";
 import SubmissionReceipt from "./submission-receipt";
 
+type SourceKind = "typed" | "recorded_voice";
 type Props = {
+  sourceKind?: SourceKind;
   actorId: string; sourceId: string; language: "en" | "es";
   people: readonly { id: string; name: string }[];
   departments: readonly { id: string; name: string }[];
@@ -57,10 +60,14 @@ function savedReceipt(value: unknown): TaskSubmissionReceipt | null {
 }
 
 export default function TaskReviewForm(props: Props) {
-  return <TaskEditor key={JSON.stringify([props.actorId, props.sourceId])} {...props}/>;
+  const sourceKind = props.sourceKind === undefined ? "typed" : props.sourceKind;
+  if (sourceKind !== "typed" && sourceKind !== "recorded_voice") return <p role="alert">
+    {props.language === "es" ? "Esta solicitud guardada no está disponible para el perfil actual." : "This saved request is unavailable for the current profile."}
+  </p>;
+  return <TaskEditor key={JSON.stringify([sourceKind, props.actorId, props.sourceId])} {...props} sourceKind={sourceKind}/>;
 }
 
-function TaskEditor({ sourceId, people, departments, language }: Props) {
+function TaskEditor({ sourceKind, sourceId, people, departments, language }: Props & { sourceKind: SourceKind }) {
   const es = language === "es";
   const [title, setTitle] = useState(""), [details, setDetails] = useState("");
   const [target, setTarget] = useState<Target>(""), [personId, setPersonId] = useState(""), [departmentId, setDepartmentId] = useState("");
@@ -69,8 +76,12 @@ function TaskEditor({ sourceId, people, departments, language }: Props) {
   const locked = useRef(false), alive = useRef(true);
   const [transitionPending, startTransition] = useTransition();
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const initialUrl = canonicalTaskReviewDestination("/tasks/review?source=" + encodeURIComponent(sourceId));
-  const statusUrl = canonicalTaskReviewDestination("/tasks/review?source=" + encodeURIComponent(sourceId) + "&mode=status");
+  const voice = sourceKind === "recorded_voice";
+  const canonicalDestination = voice ? canonicalRecordedVoiceTaskReviewDestination : canonicalTaskReviewDestination;
+  const destinationPath = voice ? "/tasks/voice-review" : "/tasks/review";
+  const submitAction = voice ? submitRecordedVoiceTaskSourceReviewAction : submitTaskSourceReviewAction;
+  const initialUrl = canonicalDestination(destinationPath + "?source=" + encodeURIComponent(sourceId));
+  const statusUrl = canonicalDestination(destinationPath + "?source=" + encodeURIComponent(sourceId) + "&mode=status");
   const statusLink = <a className="inline-block mt-4 underline" href={statusUrl}>{es ? "Revisar el estado guardado" : "Check saved status"}</a>;
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -79,7 +90,7 @@ function TaskEditor({ sourceId, people, departments, language }: Props) {
     setPhase("pending"); setError(null);
     try {
       if (initialUrl === "/" || statusUrl === "/" ||
-        canonicalTaskReviewDestination(window.location.pathname + window.location.search) !== initialUrl) {
+        canonicalDestination(window.location.pathname + window.location.search) !== initialUrl) {
         throw new Error("Review navigation changed.");
       }
       window.history.replaceState(null, "", statusUrl);
@@ -88,13 +99,13 @@ function TaskEditor({ sourceId, people, departments, language }: Props) {
     }
     startTransition(async () => {
       try {
-        const result = await submitTaskSourceReviewAction(sourceId, {
+        const result = await submitAction(sourceId, {
           title, details: details === "" ? null : details, target,
           assignedToId: target === "person" ? personId : null,
           departmentId: target === "department" ? departmentId : null,
         });
         if (!alive.current) return;
-        const currentUrl = canonicalTaskReviewDestination(window.location.pathname + window.location.search);
+        const currentUrl = canonicalDestination(window.location.pathname + window.location.search);
         if (currentUrl !== statusUrl) { setPhase("blocked"); return; }
         const saved = savedReceipt(result);
         if (saved) {

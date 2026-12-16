@@ -5,11 +5,13 @@ import { revalidatePath } from "next/cache";
 import { db } from "@/lib/db";
 import { sendLocalizedPushToUsers } from "@/lib/push";
 import { loadNativeTaskReview } from "./task-review-native";
+import { loadNativeRecordedVoiceTaskReview } from "./recorded-voice-task-review-native";
+import { parseRecordedVoiceTaskSubmissionReference } from "./recorded-voice-task-submission-reference";
 import {
   buildTaskSubmissionReceipt, parseTaskSubmissionReference,
   TASK_SUBMISSION_SELECT, TASK_SUBMISSION_UNAVAILABLE,
 } from "./task-submission-receipt";
-import type { TaskSubmissionReceipt } from "./task-submission-receipt";
+import type { TaskSubmissionReceipt, TaskSubmissionReview } from "./task-submission-receipt";
 
 export type TaskSourceSubmissionCode =
   | "invalid_input" | "title_required" | "title_too_long" | "details_too_long"
@@ -86,7 +88,7 @@ function departmentRecipients(value: unknown, actorId: string): string[] {
 }
 
 /**
- * Explicit initial submission only; no route/action/model caller is enabled yet.
+ * Explicit initial submission only; each exported entry fixes its native source.
  * Fresh native source authorization precedes saved receipt and edited input.
  * Unique association protects a CURRENT row, not an eternal attempt ledger.
  * Unknown creates reconcile once; callers must offer status-only recovery.
@@ -95,10 +97,31 @@ export async function submitNativeTaskSource(
   requestId: unknown,
   editedInput: unknown,
 ): Promise<TaskSourceSubmissionResult> {
-  // Keep native authorization/redirect errors outside operational catches.
+  // Typed provenance remains strict; never fall through to the voice loader.
   const review = await loadNativeTaskReview(requestId);
   const reference = parseTaskSubmissionReference(review);
   if (!review || !reference) return TASK_SUBMISSION_UNAVAILABLE;
+  return submitAuthorizedTaskSource(review, reference, editedInput);
+}
+
+/** Separate fresh native voice authorization; no typed impersonation or replay. */
+export async function submitNativeRecordedVoiceTaskSource(
+  requestId: unknown,
+  editedInput: unknown,
+): Promise<TaskSourceSubmissionResult> {
+  const review = await loadNativeRecordedVoiceTaskReview(requestId);
+  const reference = parseRecordedVoiceTaskSubmissionReference(review);
+  if (!review || !reference) return TASK_SUBMISSION_UNAVAILABLE;
+  return submitAuthorizedTaskSource(review, reference, editedInput);
+}
+
+// Not an RPC or a raw-reference authorization entry. Both callers above freshly
+// resolve their fixed source before this one receipt/create/reconcile/effect body.
+async function submitAuthorizedTaskSource(
+  review: TaskSubmissionReview,
+  reference: Readonly<{ chatRequestId: string; actorId: string }>,
+  editedInput: unknown,
+): Promise<TaskSourceSubmissionResult> {
   const readReceipt = async () => {
     try {
       const row = await db.task.findUnique({

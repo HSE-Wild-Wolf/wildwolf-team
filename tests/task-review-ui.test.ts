@@ -9,6 +9,7 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import {buildTaskReview,type TaskReview} from '../lib/task-review';
 import * as receiptModule from '../lib/task-submission-receipt';
 import * as destinationModule from '../lib/task-review-destination';
+import * as voiceDestinationModule from '../lib/recorded-voice-task-review-destination';
 import {canonicalTaskReviewDestination} from '../lib/task-review-destination';
 import {loginDestination} from '../lib/login-destination';
 type Data=Record<string,unknown>;
@@ -44,7 +45,7 @@ test('closed Task destination canonicalizes only source/status and login retains
 test('thin async action passes unknown input/source unchanged and preserves service return and auth errors',async()=>{
  let calls=0,traps=0;const source=new Proxy({}, {get(){traps++;throw Error('Source trap');}}),input=new Proxy({}, {get(){traps++;throw Error('Input trap');},ownKeys(){traps++;throw Error('Input keys');}});
  const result=Object.freeze({kind:'unavailable'}),exports=evaluate('lib/actions/task-source.ts',{'@/lib/task-source-submission':{submitNativeTaskSource:async(id:unknown,value:unknown)=>{calls++;assert.equal(id,source);assert.equal(value,input);return result;}}});
- assert.deepEqual(Object.keys(exports),['submitTaskSourceReviewAction']);const action=exports.submitTaskSourceReviewAction as (id:unknown,input:unknown)=>Promise<unknown>;
+ assert.deepEqual(Object.keys(exports).sort(),['submitTaskSourceReviewAction','submitRecordedVoiceTaskSourceReviewAction'].sort());assert.equal((exports.submitRecordedVoiceTaskSourceReviewAction as (id:unknown,input:unknown)=>Promise<unknown>).constructor.name,'AsyncFunction');const action=exports.submitTaskSourceReviewAction as (id:unknown,input:unknown)=>Promise<unknown>;
  assert.equal(action.constructor.name,'AsyncFunction');assert.equal(await action(source,input),result);assert.equal(calls,1);assert.equal(traps,0);
  const denied=new Redirect('/login'),failing=evaluate('lib/actions/task-source.ts',{'@/lib/task-source-submission':{submitNativeTaskSource:async()=>{throw denied;}}});
  await assert.rejects((failing.submitTaskSourceReviewAction as typeof action)(ID,input),error=>error===denied);assert.equal(traps,0);
@@ -72,7 +73,7 @@ function pageFixture(options:PageOptions={}){
   user:strict({findMany:async(args:unknown)=>{events.push('people');peopleQueries.push(structuredClone(args));if(options.optionError)throw options.optionError;return options.people??[{id:'person-a',name:'Person <raw>',private:'not serialized'}];}}),
   department:strict({findMany:async(args:unknown)=>{events.push('departments');departmentQueries.push(structuredClone(args));if(options.optionError)throw options.optionError;return options.departments??[{id:'department-a',name:'Department <raw>',private:'not serialized'}];}})});
  const runtime=from('react/jsx-runtime'),redirect=(location:string):never=>{events.push('redirect:'+location);throw new Redirect(location);};
- const formExports=evaluate('app/tasks/review/task-review-form.tsx',{react:React,'react/jsx-runtime':runtime,'@/lib/actions/task-source':{submitTaskSourceReviewAction:()=>assert.fail('No action on SSR')},'@/lib/task-review-destination':destinationModule,'./submission-receipt':{default:Receipt,__esModule:true}});
+ const formExports=evaluate('app/tasks/review/task-review-form.tsx',{react:React,'react/jsx-runtime':runtime,'@/lib/actions/task-source':{submitTaskSourceReviewAction:()=>assert.fail('No action on SSR'),submitRecordedVoiceTaskSourceReviewAction:()=>assert.fail('No voice action on SSR')},'@/lib/task-review-destination':destinationModule,'@/lib/recorded-voice-task-review-destination':voiceDestinationModule,'./submission-receipt':{default:Receipt,__esModule:true}});
  const ActualForm=formExports.default as (props:Data)=>React.ReactElement;
  const Form=(props:Data)=>{forms.push(props);return React.createElement(ActualForm,props);};
  const auth={MANAGER_ROLES:['ADMIN','MANAGER'],getCurrentUser:async()=>{events.push('current');return user;}};
