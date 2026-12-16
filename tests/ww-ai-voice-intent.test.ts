@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {classifyCurrentCopyRequest} from '../lib/ww-ai-copy-intent';
+import {classifyCurrentCopyRequest,hasExplicitSpokenCopyDestination} from '../lib/ww-ai-copy-intent';
 const ORDER='1732904685127346081';
 const en=['zero','one','two','three','four','five','six','seven','eight','nine'],es=['cero','uno','dos','tres','cuatro','cinco','seis','siete','ocho','nueve'];
 const words=(map:string[])=>[...ORDER].map(n=>map[+n]).join(' ');
@@ -61,5 +61,44 @@ test('repetitive ASR digit references clarify before a model while exact typed r
    'Imprime la etiqueta existente de TikTok del pedido '+[...repeated].map(n=>es[+n]).join(' ')+'.'
   ])assert.equal((await classifyCurrentCopyRequest(current,'en',Date.now()+20000,{spokenDigits:true})).decision,'clarify');
   assert.equal(f.calls.length,before);
+ });
+});
+
+
+const EN_DESTINATION_FREE='Print the existing TikTok label copy for order '+ORDER+'.';
+test('spoken destination helper recognizes only the frozen whole-word EN/ES destination vocabulary without model effects',async()=>{
+ await fixture(async f=>{
+  for(const word of ['printer','printers','impresora','impresoras','station','stations','estación','estaciones','destination','destinations','destino','destinos','Zebra','BigZebra','BIG ZEBRA']){
+   assert.equal(hasExplicitSpokenCopyDestination('Print the existing label ('+word+').'),true,word);
+  }
+  for(const text of ['',EN_DESTINATION_FREE,'reprinter','stationary','destinationsX','destinotest','impresorita','BigZebras','zebrafish','myprinter','workstation','station_1','at UnknownNickname']){
+   assert.equal(hasExplicitSpokenCopyDestination(text),false,text);
+  }
+  assert.equal(f.calls.length,0,'A deny-only data helper never calls the semantic model');
+ });
+});
+test('a destination word is a deny-only signal, never authority or a rewritten semantic proposal',async()=>{
+ await fixture(async f=>{
+  for(const message of [EN_DESTINATION_FREE+' On printer B.','Imprime la etiqueta existente de TikTok del pedido '+ORDER+' en la impresora B.']){
+   assert.equal(hasExplicitSpokenCopyDestination(message),true);
+   const proposal=await classifyCurrentCopyRequest(message,'en',Date.now()+20000,{spokenDigits:true});
+   assert.equal(proposal.decision,'execute','The otherwise-valid semantic proposal remains unchanged; service enforces destination refusal');
+   assert.equal(proposal.orderId,ORDER);assert.equal(proposal.authorizationText,message);
+  }
+  assert.equal(f.calls.length,2);
+ });
+});
+test('recognized destination language does not promote quoted/negated/hypothetical or reported source text',async()=>{
+ await fixture(async f=>{
+  for(const message of [
+   'Do not print the existing TikTok label for '+ORDER+' on printer B.',
+   '"Print the existing TikTok label for '+ORDER+' on printer B."',
+   'If I print the existing TikTok label for '+ORDER+' on printer B.',
+   'Ella dijo imprime la etiqueta de TikTok del pedido '+ORDER+' en la impresora B.'
+  ]){
+   assert.equal(hasExplicitSpokenCopyDestination(message),true);
+   assert.notEqual((await classifyCurrentCopyRequest(message,'en',Date.now()+20000,{spokenDigits:true})).decision,'execute');
+  }
+  assert.equal(f.calls.length,0);
  });
 });

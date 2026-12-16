@@ -9,7 +9,7 @@ import { customerOrderContext } from './ww-ai-order-context';
 import {readShippingPreflight} from './ww-ai-shipping-context';
 import {shippingCopyAuthorizations} from './ww-ai-shipping-copy-service';
 import {copyActions,copyRoute,copyReply,readCopyPrinters} from './ww-ai-copy-action';
-import {copyIntentCandidate,classifyCurrentCopyRequest} from './ww-ai-copy-intent';
+import {copyIntentCandidate,classifyCurrentCopyRequest,hasExplicitSpokenCopyDestination} from './ww-ai-copy-intent';
 import {attendanceReadiness} from './ww-ai-attendance-readiness';
 import {readMediaCapacity} from './ww-ai-media-capacity';
 import {readDatabaseSize} from './ww-ai-database-size';
@@ -463,6 +463,7 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
       if(plan.decision==='clarify')return await finishCopy({reply:copyReply('reference_required',null,null,language),shippingCopy:{version:1,status:'reference_required',requestId:b.id,postagePurchased:false,physicalPrintVerified:false}});
       if(plan.decision==='execute'){
         if(voice&&(!caller.voiceSource?.targetOrderId||plan.orderId!==caller.voiceSource.targetOrderId))return await finishCopy({reply:language==='es'?'El pedido hablado no coincide con el pedido elegido antes de grabar. Revisa el número y graba otra solicitud. No se envió ninguna impresión.':'The spoken order does not match the order entered before recording. Check the number and record a new request. No print was sent.',shippingCopy:{version:1,status:'reference_required',requestId:b.id,postagePurchased:false,physicalPrintVerified:false}});
+        if(voice&&hasExplicitSpokenCopyDestination(message))return await finishCopy({reply:language==='es'?'Elige el destino de impresión junto al mensaje y graba una nueva solicitud sin indicar un destino en la grabación. No se envió ninguna impresión.':'Choose the print destination beside the message, then record a new request without naming a destination in the recording. No print was sent.',shippingCopy:{version:1,status:'reference_required',requestId:b.id,postagePurchased:false,physicalPrintVerified:false}});
         const result=await actions.execute({requestId:String(b.id),actorId:a.id,entityType:type,entityId:id,sessionHash:caller.sessionHash,route,language,deadline,plan});
         // Deterministic receipt, never a second model's assertion of success.
         return await finishCopy(result);

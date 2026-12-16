@@ -6,7 +6,7 @@ import {PGlite} from '@electric-sql/pglite';
 import type {Pool} from 'pg';
 import {handleAi,installAiTestPool} from '../lib/ww-ai-service';
 import {digest} from '../lib/ww-ai-rules';
-import {verifyShippingCopyTicket,issueShippingCopyTicket} from '../lib/ww-ai-shipping-copy';
+import {verifyShippingCopyTicket,issueShippingCopyTicket,normalizeShippingCopyBinding} from '../lib/ww-ai-shipping-copy';
 
 const ORDER='1732904685127346081',TRACK='1Z1234567890123456',secret='synthetic-copy-assist-secret-only';
 const route={version:1,requestedPrinterId:11,printerId:22,station:'Synthetic Pack Station'};
@@ -255,5 +255,80 @@ test('voice read-only tools cannot borrow an old order reference and return a us
   const r=await f.call(b,'a','voice-assist');assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.shippingCopy.status,'reference_required');assert.match(r.body.reply,/could not clearly identify/);
   assert.equal(f.calls.genericModel,1);assert.equal(f.calls.preflight,0);assert.equal(f.calls.posts,0);assert.equal(f.calls.semantic,0);
   const before={...f.calls};assert.equal((await f.call(b,'a','voice-status')).body.status,'complete');assert.deepEqual(f.calls,before);
+ }finally{await f.close();}
+});
+
+
+const DESTINATION_EN='Choose the print destination beside the message, then record a new request without naming a destination in the recording. No print was sent.';
+const DESTINATION_ES='Elige el destino de impresión junto al mensaje y graba una nueva solicitud sin indicar un destino en la grabación. No se envió ninguna impresión.';
+async function noDestinationDispatch(f:Awaited<ReturnType<typeof fixture>>,id:string){
+ assert.equal(await f.count('ww_ai_shipping_copy_authorizations',id),0);
+ const attempts=await f.db.query<{n:number}>("SELECT count(*)::int AS n FROM ww_ai_audit WHERE entity_id=$1 AND action='shipping_copy_dispatch_attempt'",[id]);assert.equal(attempts.rows[0].n,0);
+}
+test('otherwise-valid recorded EN/ES destination requests clarify before grant/dispatch even for matching, unknown or multiple printer words',async()=>{
+ const f=await fixture();
+ try{
+  const cases=[
+   [EN+' On printer B.','en'],[ES+' En la impresora B.','es'],
+   [EN+' On the Synthetic Zebra.','en'],[EN+' At the Synthetic Pack Station.','en'],
+   [EN+' On printer A or printer B.','en'],[ES+' En una estación desconocida.','es'],
+   [EN+' To an unknown destination.','en'],[ES+' En los destinos indicados.','es'],
+   [EN+' On BigZebra.','en'],
+  ] as const;
+  for(const [message,language]of cases){
+   const b=voiceBody(f,{language});assert.equal((await f.call(b,'a','voice-reserve')).response.status,201);await uploadVoice(f,b);f.setAsr(message);
+   const before={...f.calls},r=await f.call(b,'a','voice-assist');assert.equal(r.response.status,200,JSON.stringify(r.body));
+   assert.equal(r.body.reply,language==='es'?DESTINATION_ES:DESTINATION_EN);assert.equal(r.body.transcript,message);
+   assert.equal(r.body.shippingCopy.status,'reference_required');assert.equal(r.body.shippingCopy.requestId,b.id);
+   assert.equal(r.body.shippingCopy.postagePurchased,false);assert.equal(r.body.shippingCopy.physicalPrintVerified,false);
+   assert.equal(f.calls.semantic,before.semantic+1);for(const key of ['genericModel','printers','preflight','posts','gets'] as const)assert.equal(f.calls[key],before[key],key);
+   await noDestinationDispatch(f,b.id);
+   const chat=(await f.db.query<{message:string}>('SELECT message FROM ww_ai_chat_requests WHERE id=$1',[b.id])).rows[0];
+   const evidence=(await f.db.query<{transcript:string;sha256:string}>('SELECT transcript,sha256 FROM ww_ai_evidence WHERE id=$1',[b.evidenceId])).rows[0];
+   const canonical=(await f.db.query<{details:{message:string;transcriptHash:string;sourceHash:string}}>("SELECT details FROM ww_ai_audit WHERE action='voice_request_transcribed' AND entity_id=$1",[b.id])).rows[0].details;
+   assert.equal(chat.message,message);assert.equal(evidence.transcript,message);assert.equal(evidence.sha256,digest(wav));
+   assert.equal(canonical.message,message);assert.equal(canonical.transcriptHash,digest(message));assert.equal(canonical.sourceHash,digest(wav));
+   const after={...f.calls},asr=f.getAsrCalls(),status=await f.call(b,'a','voice-status');assert.equal(status.body.reply,r.body.reply);
+   assert.deepEqual(f.calls,after);assert.equal(f.getAsrCalls(),asr);await noDestinationDispatch(f,b.id);
+  }
+  // Original no-destination positive EN/ES/spoken-order tests above remain
+  // unchanged and prove once-only accepted-queue behavior separately.
+ }finally{await f.close();}
+});
+test('independent captured order mismatch keeps precedence over the new spoken destination clarification',async()=>{
+ const f=await fixture();
+ try{
+  const b=voiceBody(f,{shippingOrderId:'1732904685127346082'}),message=EN+' On printer B.';
+  await f.call(b,'a','voice-reserve');await uploadVoice(f,b);f.setAsr(message);
+  const r=await f.call(b,'a','voice-assist');assert.equal(r.response.status,200);assert.equal(r.body.shippingCopy.status,'reference_required');
+  assert.match(r.body.reply,/spoken order does not match the order entered before recording/);assert.notEqual(r.body.reply,DESTINATION_EN);
+  assert.equal(r.body.transcript,message);assert.equal(f.calls.semantic,1);assert.equal(f.calls.posts,0);assert.equal(f.calls.printers,0);await noDestinationDispatch(f,b.id);
+ }finally{await f.close();}
+});
+test('historical already-issued voice request containing destination words recovers original route GET-only before saved reply or new guard',async()=>{
+ const f=await fixture();
+ try{
+  const b=voiceBody(f),message=EN+' On printer B.';
+  await f.call(b,'a','voice-reserve');await uploadVoice(f,b);f.setAsr(message);
+  const guarded=await f.call(b,'a','voice-assist');assert.equal(guarded.body.reply,DESTINATION_EN);await noDestinationDispatch(f,b.id);
+  // Synthetic historical fixture setup only: model a durable authorization/
+  // attempt already issued by an earlier release for this exact frozen source.
+  // No source/ASR/hash is rewritten and no executor/POST runs during setup.
+  const binding=normalizeShippingCopyBinding({version:1,requestId:b.id,actorId:users.a.id,entityType:b.entityType,entityId:b.entityId,channel:'TikTok',orderId:ORDER,tracking:TRACK,requestedPrinterId:11,printerId:22,station:route.station,document:'label',isTest:false});
+  const created=new Date(Date.now()-1000).toISOString(),expires=new Date(Date.now()+120000).toISOString();
+  await f.db.query('INSERT INTO ww_ai_shipping_copy_authorizations(request_id,actor_id,session_hash,binding,binding_hash,created_at,dispatch_expires_at) VALUES($1,$2,$3,$4::jsonb,$5,$6,$7)',[b.id,users.a.id,digest(users.a.token),JSON.stringify(binding),digest(JSON.stringify(binding)),created,expires]);
+  await f.db.query('INSERT INTO ww_ai_audit(actor_id,action,entity_id,details) VALUES($1,$2,$3,$4::jsonb)',[users.a.id,'shipping_copy_dispatch_attempt',b.id,JSON.stringify({binding,postagePurchased:false})]);
+  const before={...f.calls},asr=f.getAsrCalls();f.setOpsOutage();f.setAsr('Do not start another ASR');
+  const tampered=await f.call({...b,shippingRoute:{...route,printerId:99}},'a','voice-status');assert.equal(tampered.response.status,409);assert.deepEqual(f.calls,before);
+  for(const op of ['voice-status','voice-assist']){
+   const r=await f.call(b,'a',op);assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.shippingCopy.status,'queued');assert.equal(r.body.shippingCopy.reconciled,true);
+   assert.equal(f.claimsSeen.at(-1)?.mode,'status');assert.equal(f.claimsSeen.at(-1)?.binding.printerId,22);assert.equal(f.claimsSeen.at(-1)?.binding.station,route.station);
+   assert.equal(r.body.transcript,message);
+  }
+  for(const key of ['semantic','genericModel','printers','preflight','posts','ops'] as const)assert.equal(f.calls[key],before[key]);
+  assert.equal(f.calls.gets,before.gets+2);assert.equal(f.getAsrCalls(),asr);assert.equal(f.calls.posts,0);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',b.id),1);
+  assert.equal((await f.db.query<{n:number}>("SELECT count(*)::int AS n FROM ww_ai_audit WHERE entity_id=$1 AND action='shipping_copy_dispatch_attempt'",[b.id])).rows[0].n,1);
+  assert.equal((await f.db.query<{message:string}>('SELECT message FROM ww_ai_chat_requests WHERE id=$1',[b.id])).rows[0].message,message);
  }finally{await f.close();}
 });

@@ -24,6 +24,11 @@ const PRINT=/\b(?:print|prints|printing|reprint|re-print|copy|copies|imprime|imp
 const LABEL=/\b(?:label|labels|etiqueta|etiquetas)\b/;
 const SLIP=/\b(?:packing\s+slip|pack\s+slip|slip|albaran|lista\s+de\s+empaque|lista\s+de\s+embalaje)\b/;
 
+// Deny-only recognized wording. This neither resolves nor selects a printer.
+export function hasExplicitSpokenCopyDestination(message:string):boolean{
+  return typeof message==='string'&&/\b(?:printers?|impresoras?|stations?|estacion(?:es)?|destinations?|destinos?|zebra|bigzebra)\b/.test(fold(message));
+}
+
 // A cheap routing hint only. A match never authorizes any effect.
 export function copyIntentCandidate(message:string):boolean{
   if(typeof message!=='string'||!message.trim()||message.length>12000)return false;
