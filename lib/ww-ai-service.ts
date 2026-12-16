@@ -5,7 +5,7 @@ import { liveEvidenceArchive, liveArchiveModelContext } from './ww-ai-live-evide
 import { Pool, type PoolClient } from 'pg';
 import { ApiError, ensure, text, uuid, digest, MAX_BYTES, CHUNK_BYTES, validMedia, sortoutMeasurement, disposition, byteRange, easternDay } from './ww-ai-rules';
 import { workOrder, opsRead } from './ww-ai-source';
-import { customerOrderContext } from './ww-ai-order-context';
+import { customerOrderContext, parseExplicitTodayTikTokSku } from './ww-ai-order-context';
 import {readShippingPreflight} from './ww-ai-shipping-context';
 import {shippingCopyAuthorizations} from './ww-ai-shipping-copy-service';
 import {copyActions,copyRoute,copyReply,readCopyPrinters} from './ww-ai-copy-action';
@@ -453,6 +453,31 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
     }
     await entity(type,id);
     job=await reserveModelJob(a,'assist',String(b.id));
+    const literalSku=parseExplicitTodayTikTokSku(message);
+    if(literalSku.kind==='literal'){
+      const customerOrders=await customerOrderContext(message),es=language==='es',sku=literalSku.skuId;
+      let reply=es
+        ? 'No se pudo verificar el conteo de pedidos sincronizados para el SKU literal de TikTok '+sku+'. No hay un conteo verificado; esto no significa cero.'
+        : 'The synced order count for literal TikTok SKU '+sku+' could not be verified. No verified count is available; this is not zero.';
+      if(customerOrders?.available&&customerOrders.skuId===sku){
+        const p=customerOrders,n=p.counts;
+        if(n.allOrders===0){
+          reply=es
+            ? 'Ningún pedido de cliente sincronizado creado el '+p.date+' ('+p.timeZone+') coincidió con el SKU literal de TikTok '+sku+'. Fuente consultada: '+p.sourceQueriedAt+'. Esto no confirma que exista en el catálogo; no está verificada la cobertura actual de la sincronización. No se proporcionan cantidades de unidades.'
+            : 'No synced customer orders created on '+p.date+' ('+p.timeZone+') matched literal TikTok SKU '+sku+'. Source checked at '+p.sourceQueriedAt+'. This does not confirm catalog existence; current marketplace sync completeness is unverified. Unit counts are not supplied.';
+        }else{
+          reply=es
+            ? 'SKU literal de TikTok '+sku+': '+n.allOrders+' pedidos distintos de clientes creados el '+p.date+' ('+p.timeZone+') en la base sincronizada. '+n.notCancelledOrders+' tienen un estado registrado distinto de CANCELLED; '+n.cancelledOrders+' están cancelados y '+n.unknownStatusOrders+' no tienen estado registrado. El total incluye los cancelados y los que no tienen estado registrado. Fuente consultada: '+p.sourceQueriedAt+'. No está verificado que la sincronización incluya todos los pedidos actuales de TikTok. Son pedidos, no unidades.'
+            : 'TikTok literal SKU '+sku+': '+n.allOrders+' distinct synced customer orders created on '+p.date+' ('+p.timeZone+'). '+n.notCancelledOrders+' have a recorded status other than CANCELLED; '+n.cancelledOrders+' are cancelled and '+n.unknownStatusOrders+' have no recorded status. The total includes cancelled orders and orders without a recorded status. Source checked at '+p.sourceQueriedAt+'. Current marketplace sync completeness is unverified. These are orders, not units.';
+        }
+      }
+      await transaction(async c=>{
+        await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,reply]);
+        await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({deterministicLiteralSku:true,providerCalls:0})]);
+        await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,customerOrders,shippingPreflights:[],answerMode:'literal_sku_counts'});
+      });
+      return json({reply,inventoryPosted:false,shippingPreflights:[]});
+    }
     const copyCandidate=copyIntentCandidate(message)||voice&&!!caller.voiceSource?.targetOrderId;
     if(voice&&(!enabled||!dispatchEnabled||!claimed.dispatchAuthority)&&copyCandidate){
       const plan=await classifyCurrentCopyRequest(message,language,deadline,{spokenDigits:true});
