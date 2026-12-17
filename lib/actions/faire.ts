@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { requireUser, requireRole, MANAGER_ROLES } from "@/lib/auth";
+import { notifyManagers } from "@/lib/push";
 
 // --- Product catalog: Admin-only ---
 
@@ -85,14 +86,32 @@ export async function addFaireRequestAction(
     return { error: parsed.error.issues[0]?.message ?? "Invalid input" };
   }
 
-  await db.faireRequestItem.create({
+  const request = await db.faireRequestItem.create({
     data: {
       productId: parsed.data.productId,
       quantity: parsed.data.quantity,
       notes: parsed.data.notes,
       requestedById: user.id,
     },
+    select: {
+      quantity: true,
+      product: { select: { sku: true, name: true } },
+    },
   });
+
+  const product = `${request.product.sku} — ${request.product.name}`;
+  await notifyManagers(user.id, {
+    EN: {
+      title: "New Faire request",
+      body: `${request.quantity} × ${product} · Requested by ${user.name}`,
+      url: "/faire",
+    },
+    ES: {
+      title: "Nueva solicitud de Faire",
+      body: `${request.quantity} × ${product} · Solicitado por ${user.name}`,
+      url: "/faire",
+    },
+  }).catch(() => {});
 
   revalidatePath("/faire");
   return {};
