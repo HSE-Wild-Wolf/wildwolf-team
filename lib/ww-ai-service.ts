@@ -740,7 +740,7 @@ export async function handleAi(req:Request) {
   try {
     checkOrigin(req);
     const url=new URL(req.url), op=url.searchParams.get('op') || 'session';
-    if(op==='health' && req.method==='GET')return json({release:'ww-ai-live-pilot-1',liveVoicePilot:{scope:'manager_read_only',maxConversationMs:120000,serverWatchdog:'best_effort'},typedExistingCopyEnabled:typedCopyDispatchEnabled(),recordedVoiceRequests:true,voiceExistingCopyEnabled:voiceCopyDispatchEnabled(),voiceCopyPreview:true,shippingCopyPreview:true,inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
+    if(op==='health' && req.method==='GET')return json({release:'ww-ai-live-pilot-1',liveVoicePilot:{scope:'warehouse_read_only',employeeAccess:true,maxConversationMs:120000,serverWatchdog:'best_effort'},typedExistingCopyEnabled:typedCopyDispatchEnabled(),recordedVoiceRequests:true,voiceExistingCopyEnabled:voiceCopyDispatchEnabled(),voiceCopyPreview:true,shippingCopyPreview:true,inventoryCountCapture:true,countReviewTickets:true,countPushTickets:true,ready:!!(process.env.DATABASE_URL && process.env.WW_AI_OPS_READ_KEY && process.env.WW_AI_PROXY_SECRET),inventoryWrites:false,aiConfigured:aiConfigured(),uploadLimit:MAX_BYTES});
     if(op==='people' && req.method==='GET'){const people=await pool().query('SELECT id,name,"preferredLang" FROM "User" WHERE active ORDER BY name,id');return json({people:people.rows,signIn:'name-selection'});}
     if(op==='login' && req.method==='POST')return await login(req,await input(req));
     if(op==='shipping-copy-redeem' && req.method==='GET'){
