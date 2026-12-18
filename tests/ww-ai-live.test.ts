@@ -35,10 +35,21 @@ test('valid audio offer and provider-event normalization preserve source fragmen
   const e={type:'session.input_transcript.delta',event_id:'source.1',delta:' today? ',start_ms:20,end_ms:30};assert.deepEqual(liveEvent({type:'message',message:e}),e);
   assert.throws(()=>liveEvent({...e,end_ms:19}));
 });
-test('create is actor/context/offer bound and idempotent; manager pilot excludes employee',async()=>{
+test('create is actor/context/offer bound and idempotent; test-mode conversations exclude employee',async()=>{
   const f=await fixture();try{const request=f.body(),one=await f.live.create(a,request);assert.equal(one.providerSessionId,'live.opaque/1');assert.equal((await f.live.create(a,request)).id,one.id);assert.equal(f.counts().creations,1);
     await assert.rejects(f.live.create(b,request));await assert.rejects(f.live.create(a,{...request,isTest:false}));await assert.rejects(f.live.create(employee,f.body()));
     await assert.rejects(f.live.create(a,f.body()),(e:any)=>e.code==='live_existing');
+  }finally{await f.cleanup();}
+});
+test('employee can use a real-mode read-only conversation with verified delegation and private ownership',async()=>{
+  const f=await fixture();try{const worker={...b,role:'EMPLOYEE',preferredLang:'ES'};
+    const session=await f.live.create(worker,{...f.body(),isTest:false,language:'es'});assert.equal(session.scope,'read_only_warehouse_conversation');
+    const observer=f.observers.get(session.providerSessionId);
+    await observer.event({type:'session.input_transcript.delta',event_id:'worker-1',delta:'Necesito ayuda con mi trabajo',start_ms:0,end_ms:75});
+    await observer.event({type:'session.delegation.created',event_id:'worker-d',offset_ms:100,delegation:{id:'worker-task',target:'client'}});
+    const answer=await f.live.delegate(worker,{sessionId:session.id,delegationId:'worker-task'});assert.equal(answer.reply,'Verified read-only answer');assert.equal(f.messages[0].language,'es');assert.equal(f.messages[0].isTest,false);assert.match(f.messages[0].message,/Necesito ayuda con mi trabajo/);
+    await assert.rejects(f.live.delegate(a,{sessionId:session.id,delegationId:'worker-task'}),(e:any)=>e.code==='live_missing');
+    await assert.rejects(f.live.create({...worker,role:'UNKNOWN'},f.body()),(e:any)=>e.code==='live_role');
   }finally{await f.cleanup();}
 });
 test('only server-observed delegation and fragments can create a frozen backend request',async()=>{

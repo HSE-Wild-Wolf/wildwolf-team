@@ -45,9 +45,10 @@ export function liveHandlers(d:Dependencies){
     },duration);
   }
   async function create(a:Actor,b:Record<string,unknown>){
-    ensure(['ADMIN','MANAGER'].includes(a.role),'live_pilot','Live voice pilot is currently for managers / Piloto de voz para gerencia.',403);
+    ensure(['ADMIN','MANAGER','EMPLOYEE'].includes(a.role),'live_role','Active warehouse account required / Se requiere una cuenta activa.',403);
     ensure(uuid(b.id)&&uuid(b.evidenceId)&&validOffer(b.sdp),'live_offer','A valid audio connection offer is required / Se requiere una conexión de audio válida.');
     const type=text(b.entityType,20),entityId=text(b.entityId,100),isTest=b.isTest===true||a.id.startsWith('ww-ai-verification-');
+    ensure(!isTest||['ADMIN','MANAGER'].includes(a.role),'test_permission','Manager access required for test conversations',403);
     ensure(!entityId.startsWith('inventory-count:'),'live_context','Use recorded voice for inventory walkthroughs.',400);
     const context=await d.entity(type,entityId),language=b.language==='es'?'es':'en',hash=digest(String(b.sdp));
     const prior=await d.transaction(async c=>{
@@ -64,7 +65,7 @@ export function liveHandlers(d:Dependencies){
       await c.query('INSERT INTO ww_ai_live_sessions(id,actor_id,entity_type,entity_id,evidence_id,is_test,language,offer_hash,context_snapshot,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)',[b.id,a.id,type,entityId,b.evidenceId,isTest,language,hash,JSON.stringify(context),new Date(Date.now()+LIVE_MS).toISOString()]);
       await d.audit(c,a,'live_requested',String(b.id),{entityType:type,entityId,isTest,evidenceId:b.evidenceId,actionsEnabled:[],lifetimePolicy:'best_effort_server_watchdog'});return null;
     });
-    const response=(row:any)=>({id:row.id,providerSessionId:row.provider_session_id,sdp:row.answer_sdp,maxDurationMs:LIVE_MS,scope:'read_only_manager_pilot',finalization:'unconfirmed'});
+    const response=(row:any)=>({id:row.id,providerSessionId:row.provider_session_id,sdp:row.answer_sdp,maxDurationMs:LIVE_MS,scope:'read_only_warehouse_conversation',finalization:'unconfirmed'});
     if(prior){ensure(prior.state==='ready'&&new Date(prior.expires_at).getTime()>Date.now()&&Date.now()-new Date(prior.heartbeat_at).getTime()<15000,'processing','Conversation startup is pending or needs reconciliation / El inicio está pendiente.',409);return response(prior);}
     let providerId:string|undefined,control:Awaited<ReturnType<typeof attachLive>>|undefined,providerAttempted=false;
     try{
@@ -92,8 +93,9 @@ export function liveHandlers(d:Dependencies){
     return {saved:true,state:row.state,finalization:row.finalization,serverObservationFresh:!!row.heartbeat_at&&Date.now()-new Date(row.heartbeat_at).getTime()<15000};
   }
   async function delegate(a:Actor,b:Record<string,unknown>){
-    ensure(['ADMIN','MANAGER'].includes(a.role),'live_pilot','Manager access required for this pilot',403);
+    ensure(['ADMIN','MANAGER','EMPLOYEE'].includes(a.role),'live_role','Active warehouse account required / Se requiere una cuenta activa.',403);
     const row=await owned(a,b.sessionId,b),delegationId=text(b.delegationId,200);
+    ensure(!row.is_test||['ADMIN','MANAGER'].includes(a.role),'test_permission','Manager access required for test conversations',403);
     ensure(row.state==='ready'&&new Date(row.expires_at).getTime()>Date.now()&&Date.now()-new Date(row.heartbeat_at).getTime()<15000,'live_inactive','Conversation no longer active / Conversación terminada.',409);
     const bound=await d.transaction(async c=>{
       await c.query('SELECT pg_advisory_xact_lock(hashtext($1))',['live-delegate:'+row.id]);
@@ -104,7 +106,7 @@ export function liveHandlers(d:Dependencies){
       const original=fragments.map((f:any)=>f.payload.delta).join('');ensure(original.trim(),'processing','Waiting for the server-observed transcript',409);
       ensure(original.length<=11000,'live_limit','Save and begin a new short conversation / Guarda e inicia otra conversación.',413);
       const n=(await c.query('SELECT count(*)::int AS n FROM ww_ai_live_delegations WHERE session_id=$1',[row.id])).rows[0].n;ensure(n<20,'live_limit','Conversation question limit reached',429);
-      const requestId=randomUUID();const source='Live microphone transcript through '+event.offset_ms+'ms (provider sideband). Answer the most recent request or correction in at most 100 spoken words, preserving source/date/status limitations. This pilot can read and explain only; do not execute business actions. Original speech follows:\n'+original;
+      const requestId=randomUUID();const source='Live microphone transcript through '+event.offset_ms+'ms (provider sideband). Answer the most recent request or correction in at most 100 spoken words, preserving source/date/status limitations. This is a conversation with a warehouse employee. Reply naturally, ask a short clarifying question if needed, and guide them through the next concrete step. Read and explain only; do not execute business actions. Original speech follows:\n'+original;
       return (await c.query('INSERT INTO ww_ai_live_delegations(session_id,delegation_id,request_id,cutoff_ms,source_text) VALUES($1,$2,$3,$4,$5) RETURNING *',[row.id,delegationId,requestId,event.offset_ms,source])).rows[0];
     });
     if(bound.state==='complete')return {reply:bound.reply,requestId:bound.request_id};
