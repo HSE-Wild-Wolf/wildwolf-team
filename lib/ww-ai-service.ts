@@ -1,3 +1,4 @@
+import {genericLabelRequest,labelQuestion} from './ww-ai-label-help';
 import { randomBytes, timingSafeEqual, createHmac } from 'node:crypto';
 import { after } from 'next/server';
 import { liveHandlers } from './ww-ai-live-service';
@@ -452,6 +453,14 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
       return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(saved?.shippingPreflights)?saved.shippingPreflights:[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{})});
     }
     await entity(type,id);
+    if(genericLabelRequest(message)){
+      const reply=labelQuestion(language);
+      await transaction(async c=>{
+        await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,reply]);
+        await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,shippingPreflights:[],answerMode:'label_clarification'});
+      });
+      return json({reply,inventoryPosted:false,shippingPreflights:[]});
+    }
     job=await reserveModelJob(a,'assist',String(b.id));
     const literalSku=parseExplicitTodayTikTokSku(message);
     if(literalSku.kind==='literal'){
