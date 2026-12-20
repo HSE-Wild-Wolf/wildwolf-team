@@ -255,3 +255,28 @@ test('historical issued copy grant recovers original route before cached clarifi
   assert.equal(f.calls.gets,before.gets+1);assert.equal(f.calls.counts,0);assert.equal(f.calls.model,0);assert.equal(f.calls.semantic,0);assert.equal(f.calls.posts,0);assert.deepEqual(await f.jobs(b.id),jobs);
  }finally{await f.close();}
 });
+
+test('natural total wording bypasses the model and returns the dated source total',async()=>{
+ const f=await fixture();try{
+  for(const message of ['How many orders do we have today?','How many TikTok orders do we have today?','How many orders in total do we have today?']){
+   const b=f.request({message}),r=await f.call(b);assert.equal(r.response.status,200,JSON.stringify(r.body));
+   assert.match(r.body.reply,/TikTok order total \(no product filter\): 5 distinct synced customer orders/);assert.match(r.body.reply,/America\/New_York/);assert.match(r.body.reply,/sync completeness is unverified/);assert.equal(r.body.reply.includes(wrong),false);
+   assert.equal((await f.audit(b.id)).answerMode,'today_total_counts');assert.equal((await f.db.query<{message:string}>('SELECT message FROM ww_ai_chat_requests WHERE id=$1',[b.id])).rows[0].message,message);await f.noEffects(b.id);
+  }
+  assert.equal(f.calls.counts,3);
+ }finally{await f.close();}
+});
+test('natural product wording asks for literal TikTok SKU without fetching a global count',async()=>{
+ const f=await fixture();try{
+  for(const [message,language] of [['How many orders of Bully Sticks do we have today?','en'],['How many orders for Bully Sticks do we have today?','en'],['How many TikTok orders of Bully Sticks do we have today?','en'],['\u00bfCu\u00e1ntos pedidos de Bully Sticks tenemos hoy?','es']])await clarified(f,f.request({message,language}),language);
+  assert.equal(f.calls.counts,0);assert.equal(f.calls.model,0);assert.equal(f.calls.semantic,0);
+ }finally{await f.close();}
+});
+test('natural literal SKU wording keeps exact IDs and source qualifiers without model inference',async()=>{
+ const f=await fixture();try{
+  for(const message of ['How many orders for TikTok SKU '+SKU+' do we have today?','How many orders do we have today for TikTok SKU '+SKU+'?']){
+   const b=f.request({message}),r=await f.call(b);assert.equal(r.response.status,200,JSON.stringify(r.body));assert.match(r.body.reply,/TikTok literal SKU 000123: 5 distinct synced customer orders/);assert.match(r.body.reply,/These are orders, not units/);assert.equal((await f.audit(b.id)).answerMode,'literal_sku_counts');await f.noEffects(b.id);
+  }
+  assert.equal(f.calls.counts,2);for(const r of f.requests)assert.equal(new URL(r.url).searchParams.get('skuId'),SKU);
+ }finally{await f.close();}
+});

@@ -6,7 +6,7 @@ import { liveEvidenceArchive, liveArchiveModelContext } from './ww-ai-live-evide
 import { Pool, type PoolClient } from 'pg';
 import { ApiError, ensure, text, uuid, digest, MAX_BYTES, CHUNK_BYTES, validMedia, sortoutMeasurement, disposition, byteRange, easternDay } from './ww-ai-rules';
 import { workOrder, opsRead } from './ww-ai-source';
-import { customerOrderContext, parseExplicitTodayTikTokSku, isTodayOrderCountQuestion } from './ww-ai-order-context';
+import { customerOrderContext, parseExplicitTodayTikTokSku, parseTodayOrderQuestionScope } from './ww-ai-order-context';
 import {readShippingPreflight} from './ww-ai-shipping-context';
 import {shippingCopyAuthorizations} from './ww-ai-shipping-copy-service';
 import {copyActions,copyRoute,copyReply,readCopyPrinters} from './ww-ai-copy-action';
@@ -487,7 +487,8 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
       });
       return json({reply,inventoryPosted:false,shippingPreflights:[]});
     }
-    const todayTotalQuestion=!/[\r\n]/.test(message)&&/^(?:how many (?:tiktok )?orders(?: in total)? today|¿?(?:cuantos pedidos|cuantas ordenes)(?: de tiktok)? (?:hay|tenemos)(?: en total)? hoy)[?.]?$/.test(message.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim());
+    const todayScope=parseTodayOrderQuestionScope(message);
+    const todayTotalQuestion=todayScope?.kind==='total';
     if(todayTotalQuestion){
       const customerOrders=await customerOrderContext(message),es=language==='es';
       let reply=es
@@ -512,9 +513,7 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
       });
       return json({reply,inventoryPosted:false,shippingPreflights:[]});
     }
-    const productQuestion=literalSku.kind==='unfiltered'&&isTodayOrderCountQuestion(message)&&!/[\r\n]/.test(message)
-      ? /^(?:how many orders (?:of|for) (.+) today|¿?(?:cu[aá]ntos pedidos|cu[aá]ntas [oó]rdenes) de (.+) hay hoy)[?.]?$/i.exec(message.trim()):null;
-    const opaqueProduct=productQuestion?.[1]??productQuestion?.[2];
+    const opaqueProduct=literalSku.kind==='unfiltered'&&todayScope?.kind==='product'?todayScope.product:null;
     if(typeof opaqueProduct==='string'&&opaqueProduct.length>=1&&opaqueProduct.length<=200&&/\p{L}/u.test(opaqueProduct)&&
       opaqueProduct===opaqueProduct.trim()&&!/[\u0000-\u001f\u007f-\u009f]/.test(opaqueProduct)&&!/[^\S ]/.test(opaqueProduct)&&
       !/  /.test(opaqueProduct)&&!/[?¿]/.test(opaqueProduct)){

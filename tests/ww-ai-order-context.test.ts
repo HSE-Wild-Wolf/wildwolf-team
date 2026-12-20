@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {isTodayOrderCountQuestion,customerOrderContext,parseExplicitTodayTikTokSku} from '../lib/ww-ai-order-context';
+import {isTodayOrderCountQuestion,customerOrderContext,parseExplicitTodayTikTokSku,parseTodayOrderQuestionScope} from '../lib/ww-ai-order-context';
 const now=new Date('2026-12-15T03:00:00Z');
 function fixture(){return {available:true,source:'Wild Wolf synced TikTok customer orders',channel:'TikTok',metric:'distinct_orders_created',date:'2026-12-14',timeZone:'America/New_York',skuId:null,
   sourceQueriedAt:now.toISOString(),retrievedAt:now.toISOString(),sourceCoverage:'complete_for_synced_database_day',liveMarketplaceCompleteness:'unknown',syncWatermark:null,latestOrderUpdateAt:null,
@@ -242,4 +242,28 @@ test('filtered truncation and source failures are unavailable while existing unf
  }
  const plain=scopedFixture([2,1,1,0],Array.from({length:100},()=>[2,1] as const));plain.productCount=101;plain.productsTruncated=true;
  await withExplicitSource('How many orders today?',plain,[],result=>{assert.deepEqual(result,plain);if(result?.available){assert.equal(result.productsTruncated,true);assert.equal(result.sourceCoverage,'complete_for_synced_database_day');assert.equal(result.liveMarketplaceCompleteness,'unknown');}});
+});
+
+test('natural today questions keep total, product clarification and exact SKU scopes separate',()=>{
+ for(const message of ['How many orders do we have today?','How many TikTok orders do we have today?','How many orders in total do we have today?','\u00bfCu\u00e1ntos pedidos tenemos hoy?'])assert.deepEqual(parseTodayOrderQuestionScope(message),{kind:'total'},message);
+ for(const message of ['How many orders of Bully Sticks do we have today?','How many orders for Bully Sticks do we have today?','How many TikTok orders of Bully Sticks do we have today?','\u00bfCu\u00e1ntos pedidos de Bully Sticks tenemos hoy?'])assert.deepEqual(parseTodayOrderQuestionScope(message),{kind:'product',product:'Bully Sticks'},message);
+ for(const message of ['How many orders do we have yesterday?','How many Amazon orders do we have today?','How many work orders do we have today?','How many orders do we have today? Print a label','How many orders of Bully\nSticks do we have today?','How many orders for TikTok SKU 123 and TikTok SKU 456 do we have today?'])assert.equal(parseTodayOrderQuestionScope(message),null,message);
+});
+test('natural literal SKU questions preserve leading-zero IDs and use only the filtered source',async()=>{
+ const id='000123',messages=[
+  'How many orders for TikTok SKU '+id+' do we have today?',
+  'How many orders of TikTok SKU '+id+' do we have today?',
+  'How many orders do we have today for TikTok SKU '+id+'?',
+  'How many TikTok orders for TikTok SKU '+id+' do we have today?',
+  '\u00bfCu\u00e1ntos pedidos tenemos hoy para el TikTok SKU '+id+'?',
+  '\u00bfCu\u00e1ntos pedidos del TikTok SKU '+id+' tenemos hoy?'
+ ];
+ const previous=globalThis.fetch;
+ try{
+  for(const message of messages){
+   assert.deepEqual(parseExplicitTodayTikTokSku(message),{kind:'literal',skuId:id});let calls=0;
+   globalThis.fetch=async(url,init)=>{calls++;const u=new URL(String(url));assert.equal(u.searchParams.get('skuId'),id);assert.equal(u.searchParams.get('date'),'2026-12-14');assert.equal(init?.method,'GET');const p={...fixture(),skuId:id};p.products[0].sku_id=id;return Response.json(p);};
+   const context=await customerOrderContext(message,now);assert.equal(context?.available,true);assert.equal(calls,1);if(context?.available)assert.equal(context.skuId,id);
+  }
+ }finally{globalThis.fetch=previous;}
 });

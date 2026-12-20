@@ -11,8 +11,8 @@ const SKU_REFERENCE_CUE=/\bskus?\b|\bskus?(?=[0-9])|\btiktok[ \t]*skus?(?=[0-9]|
 const foldSkuWords=(value:string)=>value.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
 const hasSkuReferenceCue=(message:string)=>SKU_REFERENCE_CUE.test(foldSkuWords(message));
 const LITERAL_SKU_MARKER='(?:tiktok sku|sku de tiktok) ([0-9]{1,30})';
-const ENGLISH_LITERAL_SKU=new RegExp('^how many orders(?: today for '+LITERAL_SKU_MARKER+'| for '+LITERAL_SKU_MARKER+' today)[?.]?$');
-const SPANISH_LITERAL_SKU=new RegExp('^¿?(?:cuantos pedidos|cuantas ordenes)(?: hay hoy para el '+LITERAL_SKU_MARKER+'| del '+LITERAL_SKU_MARKER+' hay hoy)[?.]?$');
+const ENGLISH_LITERAL_SKU=new RegExp('^how many (?:tiktok )?orders(?: today for '+LITERAL_SKU_MARKER+'| (?:for|of) '+LITERAL_SKU_MARKER+'(?: do we have)? today| do we have today for '+LITERAL_SKU_MARKER+')[?.]?$');
+const SPANISH_LITERAL_SKU=new RegExp('^¿?(?:cuantos pedidos|cuantas ordenes)(?: (?:hay|tenemos) hoy para el '+LITERAL_SKU_MARKER+'| del '+LITERAL_SKU_MARKER+' (?:hay|tenemos) hoy)[?.]?$');
 
 /** Current literal references only. Numeric tokens are never accent-folded or reconstructed. */
 export function parseExplicitTodayTikTokSku(message:string):{kind:'unfiltered'}|{kind:'literal';skuId:string}|{kind:'invalid'}{
@@ -25,8 +25,20 @@ export function parseExplicitTodayTikTokSku(message:string):{kind:'unfiltered'}|
   // and punctuation. Only words may fold; the ASCII capture comes from raw digits.
   const question=tokens.map(token=>/\p{N}/u.test(token)?token:foldSkuWords(token)).join(' ');
   const match=ENGLISH_LITERAL_SKU.exec(question)||SPANISH_LITERAL_SKU.exec(question);
-  const skuId=match?.[1]??match?.[2];
+  const skuId=match?.[1]??match?.[2]??match?.[3];
   return skuId===undefined?{kind:'invalid'}:{kind:'literal',skuId};
+}
+
+/** Complete natural questions only; product names remain opaque clarification input. */
+export function parseTodayOrderQuestionScope(message:string):{kind:'total'}|{kind:'product';product:string}|null{
+  if(typeof message!=='string'||/[\r\n]/.test(message)||parseExplicitTodayTikTokSku(message).kind!=='unfiltered'||!isTodayOrderCountQuestion(message))return null;
+  const folded=foldSkuWords(message).trim();
+  if(/^(?:how many (?:tiktok )?orders(?: in total)?(?: do we have)? today|\u00bf?(?:cuantos pedidos|cuantas ordenes)(?: de tiktok)? (?:hay|tenemos)(?: en total)? hoy)[?.]?$/.test(folded))return {kind:'total'};
+  const match=/^(?:how many (?:tiktok )?orders (?:of|for) (.+?)(?: do we have)? today|\u00bf?(?:cu[a\u00e1]ntos pedidos|cu[a\u00e1]ntas [o\u00f3]rdenes) de (.+?) (?:hay|tenemos) hoy)[?.]?$/i.exec(message.trim());
+  const product=match?.[1]??match?.[2];
+  if(typeof product!=='string'||product.length<1||product.length>200||!/\p{L}/u.test(product)||product!==product.trim()||
+    /[\u0000-\u001f\u007f-\u009f]/.test(product)||/[^\S ]/.test(product)||/  /.test(product)||/[?\u00bf]/.test(product))return null;
+  return {kind:'product',product};
 }
 
 export function isTodayOrderCountQuestion(message:string){
