@@ -6,7 +6,7 @@ import { liveEvidenceArchive, liveArchiveModelContext } from './ww-ai-live-evide
 import { Pool, type PoolClient } from 'pg';
 import { ApiError, ensure, text, uuid, digest, MAX_BYTES, CHUNK_BYTES, validMedia, sortoutMeasurement, disposition, byteRange, easternDay } from './ww-ai-rules';
 import { workOrder, opsRead } from './ww-ai-source';
-import { customerOrderContext, parseExplicitTodayTikTokSku, parseTodayOrderQuestionScope } from './ww-ai-order-context';
+import { customerOrderContext, parseExplicitTodayTikTokSku, parseTodayOrderQuestionScope, parseLiteralSkuFollowup, resolveTodaySkuFollowup } from './ww-ai-order-context';
 import {readShippingPreflight} from './ww-ai-shipping-context';
 import {shippingCopyAuthorizations} from './ww-ai-shipping-copy-service';
 import {copyActions,copyRoute,copyReply,readCopyPrinters} from './ww-ai-copy-action';
@@ -462,9 +462,30 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
       return json({reply,inventoryPosted:false,shippingPreflights:[]});
     }
     job=await reserveModelJob(a,'assist',String(b.id));
-    const literalSku=parseExplicitTodayTikTokSku(message);
+    const originalSku=parseExplicitTodayTikTokSku(message),followupTime=new Date();
+    let orderFollowup:ReturnType<typeof resolveTodaySkuFollowup>=null;
+    if(parseLiteralSkuFollowup(message)!==null){
+      const prior=await pool().query<Record<string,unknown>>(`SELECT r.id,r.actor_id,r.entity_type,r.entity_id,r.message,r.is_test,r.state,r.created_at,
+        (SELECT current_turn.created_at FROM ww_ai_chat_requests current_turn WHERE current_turn.id=$5) AS current_created_at,
+        (SELECT a.details->>'answerMode' FROM ww_ai_audit a WHERE a.action='employee_assisted' AND a.actor_id=r.actor_id AND a.entity_id=r.id::text ORDER BY a.created_at DESC,a.id DESC LIMIT 1) AS answer_mode
+        FROM ww_ai_chat_requests r WHERE r.actor_id=$1 AND r.entity_type=$2 AND r.entity_id=$3 AND r.is_test=$4 AND r.id<>$5
+        ORDER BY r.created_at DESC,r.id DESC LIMIT 2`,[a.id,type,id,isTest,b.id]);
+      orderFollowup=resolveTodaySkuFollowup(message,{requestId:String(b.id),actorId:a.id,entityType:type,entityId:id,isTest},prior.rows,followupTime);
+    }
+    if(orderFollowup?.kind==='expired'){
+      const reply=language==='es'
+        ? 'La pregunta anterior era para el '+orderFollowup.date+'. Haz la pregunta completa para hoy con el TikTok SKU '+orderFollowup.skuId+'. No se consult\u00f3 ning\u00fan conteo.'
+        : 'The earlier question was for '+orderFollowup.date+'. Ask the full question for today with TikTok SKU '+orderFollowup.skuId+'. No count was requested.';
+      await transaction(async c=>{
+        await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,reply]);
+        await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({deterministicOrderFollowupClarification:true,providerCalls:0})]);
+        await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,customerOrders:null,shippingPreflights:[],answerMode:'order_followup_clarification',orderFollowup});
+      });
+      return json({reply,inventoryPosted:false,shippingPreflights:[]});
+    }
+    const literalSku=orderFollowup?.kind==='count'?{kind:'literal' as const,skuId:orderFollowup.skuId}:originalSku;
     if(literalSku.kind==='literal'){
-      const customerOrders=await customerOrderContext(message),es=language==='es',sku=literalSku.skuId;
+      const customerOrders=orderFollowup?.kind==='count'?await customerOrderContext('How many orders today for TikTok SKU '+literalSku.skuId+'?',followupTime):await customerOrderContext(message),es=language==='es',sku=literalSku.skuId;
       let reply=es
         ? 'No se pudo verificar el conteo de pedidos sincronizados para el SKU literal de TikTok '+sku+'. No hay un conteo verificado; esto no significa cero.'
         : 'The synced order count for literal TikTok SKU '+sku+' could not be verified. No verified count is available; this is not zero.';
@@ -483,7 +504,7 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
       await transaction(async c=>{
         await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,reply]);
         await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({deterministicLiteralSku:true,providerCalls:0})]);
-        await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,customerOrders,shippingPreflights:[],answerMode:'literal_sku_counts'});
+        await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,customerOrders,shippingPreflights:[],answerMode:'literal_sku_counts',...(orderFollowup?.kind==='count'?{orderFollowup}:{})});
       });
       return json({reply,inventoryPosted:false,shippingPreflights:[]});
     }
@@ -518,8 +539,8 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
       opaqueProduct===opaqueProduct.trim()&&!/[\u0000-\u001f\u007f-\u009f]/.test(opaqueProduct)&&!/[^\S ]/.test(opaqueProduct)&&
       !/  /.test(opaqueProduct)&&!/[?¿]/.test(opaqueProduct)){
       const reply=language==='es'
-        ? 'No puedo verificar un conteo por nombre de producto con la fuente actual. Pregunta por un SKU exacto de TikTok, por ejemplo: "¿Cuántos pedidos hay hoy para el TikTok SKU 123?" Sustituye 123 por ese ID de SKU. No hay un conteo verificado para esta solicitud.'
-        : 'I can’t verify a product-name count from the current source. Ask about one exact TikTok SKU, for example: "How many orders today for TikTok SKU 123?" Replace 123 with that SKU ID. No verified count is available for this request.';
+        ? 'No puedo verificar un conteo por nombre de producto con la fuente actual. Pregunta por un SKU exacto de TikTok, por ejemplo: "¿Cuántos pedidos hay hoy para el TikTok SKU 123?" Sustituye 123 por ese ID de SKU. No hay un conteo verificado para esta solicitud. Puedes responder solo con el ID exacto del SKU de TikTok para continuar esta pregunta.'
+        : 'I can’t verify a product-name count from the current source. Ask about one exact TikTok SKU, for example: "How many orders today for TikTok SKU 123?" Replace 123 with that SKU ID. No verified count is available for this request. You can reply with just the exact TikTok SKU ID to continue this question.';
       await transaction(async c=>{
         await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,reply]);
         await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({deterministicProductClarification:true,providerCalls:0})]);

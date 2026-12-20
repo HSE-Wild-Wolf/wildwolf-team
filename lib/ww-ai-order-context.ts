@@ -41,6 +41,32 @@ export function parseTodayOrderQuestionScope(message:string):{kind:'total'}|{kin
   return {kind:'product',product};
 }
 
+export function parseLiteralSkuFollowup(message:string):string|null{
+  if(typeof message!=='string'||message!==message.trim()||/[\u0000-\u001f\u007f-\u009f]/.test(message))return null;
+  const match=/^(?:([0-9]{1,30})|(?:tiktok sku|sku de tiktok|sku) ([0-9]{1,30}))[?.]?$/i.exec(message);
+  return match?.[1]??match?.[2]??null;
+}
+export type OrderFollowupOwner={requestId:string;actorId:string;entityType:string;entityId:string;isTest:boolean};
+export type TodaySkuFollowup={kind:'count'|'expired';skuId:string;sourceRequestId:string;date:string};
+function priorOrderTime(row:Record<string,unknown>,key='created_at'):number|null{
+  const value=row[key];
+  const time=value instanceof Date?value.getTime():typeof value==='string'?Date.parse(value):NaN;
+  return Number.isFinite(time)?time:null;
+}
+/** Only the immediate, completed clarification in this actor/context/day may supply intent. */
+export function resolveTodaySkuFollowup(message:string,owner:OrderFollowupOwner,previous:readonly Record<string,unknown>[],now=new Date()):TodaySkuFollowup|null{
+  const skuId=parseLiteralSkuFollowup(message),time=now.getTime();
+  if(skuId===null||!Number.isFinite(time)||!Array.isArray(previous)||previous.length<1||previous.length>2)return null;
+  const prior=previous[0],created=priorOrderTime(prior),current=priorOrderTime(prior,'current_created_at');
+  if(created===null||current===null||created>=current||current>time||typeof prior.id!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(prior.id)||
+    prior.id.toLowerCase()===owner.requestId.toLowerCase()||prior.actor_id!==owner.actorId||prior.entity_type!==owner.entityType||prior.entity_id!==owner.entityId||prior.is_test!==owner.isTest||
+    prior.state!=='complete'||prior.answer_mode!=='product_name_clarification'||typeof prior.message!=='string'||parseTodayOrderQuestionScope(prior.message)?.kind!=='product')return null;
+  if(previous.length===2){const second=priorOrderTime(previous[1]);if(second===null||second>=created)return null;}
+  const format=new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'});
+  const date=format.format(new Date(created)),currentDate=format.format(now);
+  return {kind:date===currentDate?'count':'expired',skuId,sourceRequestId:prior.id,date};
+}
+
 export function isTodayOrderCountQuestion(message:string){
   const m=message.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
   return /\b(today|hoy)\b/.test(m) && /\b(orders?|pedidos?|ordenes)\b/.test(m) &&

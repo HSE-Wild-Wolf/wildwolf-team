@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {isTodayOrderCountQuestion,customerOrderContext,parseExplicitTodayTikTokSku,parseTodayOrderQuestionScope} from '../lib/ww-ai-order-context';
+import {isTodayOrderCountQuestion,customerOrderContext,parseExplicitTodayTikTokSku,parseTodayOrderQuestionScope,parseLiteralSkuFollowup,resolveTodaySkuFollowup} from '../lib/ww-ai-order-context';
 const now=new Date('2026-12-15T03:00:00Z');
 function fixture(){return {available:true,source:'Wild Wolf synced TikTok customer orders',channel:'TikTok',metric:'distinct_orders_created',date:'2026-12-14',timeZone:'America/New_York',skuId:null,
   sourceQueriedAt:now.toISOString(),retrievedAt:now.toISOString(),sourceCoverage:'complete_for_synced_database_day',liveMarketplaceCompleteness:'unknown',syncWatermark:null,latestOrderUpdateAt:null,
@@ -266,4 +266,28 @@ test('natural literal SKU questions preserve leading-zero IDs and use only the f
    const context=await customerOrderContext(message,now);assert.equal(context?.available,true);assert.equal(calls,1);if(context?.available)assert.equal(context.skuId,id);
   }
  }finally{globalThis.fetch=previous;}
+});
+
+
+test('literal follow-ups preserve ASCII IDs and reject reconstructed or multiple references',()=>{
+ for(const [message,id] of [['000123','000123'],['SKU 000123','000123'],['tiktok sku 000123?','000123'],['SKU de TikTok 000123.','000123'],['0','0'],['9'.repeat(30),'9'.repeat(30)]])assert.equal(parseLiteralSkuFollowup(message),id,message);
+ for(const message of ['',' 123','123 ','123\n','123\r','123\u2028','SKU\t123','SKU  123','123 456','123,456','1e3','+123','12.3','9'.repeat(31),'\uff11\uff12\uff13','1\u0301','SKU 123 and 456','Print 123','How many 123?'])assert.equal(parseLiteralSkuFollowup(message),null,message);
+});
+const followOwner={requestId:'00000000-0000-4000-8000-000000000002',actorId:'employee-a',entityType:'general',entityId:'warehouse',isTest:false};
+const priorClarification={id:'00000000-0000-4000-8000-000000000001',actor_id:'employee-a',entity_type:'general',entity_id:'warehouse',is_test:false,state:'complete',answer_mode:'product_name_clarification',message:'How many orders of Bully Sticks today?',created_at:new Date('2026-12-15T01:00:00Z'),current_created_at:new Date('2026-12-15T02:59:59Z')};
+test('follow-up binds one immediate clarification to its Eastern day across a UTC date change',()=>{
+ const prior={...priorClarification,created_at:'2026-12-14T23:59:00Z'};
+ assert.deepEqual(resolveTodaySkuFollowup('SKU 000123',followOwner,[prior],now),{kind:'count',skuId:'000123',sourceRequestId:prior.id,date:'2026-12-14'});
+ assert.deepEqual(resolveTodaySkuFollowup('000123',followOwner,[prior],new Date('2026-12-15T05:00:00Z')),{kind:'expired',skuId:'000123',sourceRequestId:prior.id,date:'2026-12-14'});
+});
+test('follow-up never inherits another owner, context, mode, failed turn, ambiguous ordering or unverified clarification',()=>{
+ const changes:Record<string,unknown>[]=[{actor_id:'employee-b'},{entity_type:'work_order'},{entity_id:'elsewhere'},{is_test:true},{state:'processing'},{state:'failed'},{answer_mode:'today_total_counts'},{answer_mode:null},{message:'How many orders today?'},{created_at:'broken'},{created_at:'2026-12-16T00:00:00Z'},{current_created_at:'broken'},{current_created_at:'2026-12-16T00:00:00Z'},{current_created_at:priorClarification.created_at},{current_created_at:'2026-12-15T00:59:59Z'},{id:followOwner.requestId},{id:'not-a-uuid'}];
+ for(const change of changes)assert.equal(resolveTodaySkuFollowup('000123',followOwner,[{...priorClarification,...change}],now),null,JSON.stringify(change));
+ assert.equal(resolveTodaySkuFollowup('000123',followOwner,[],now),null);
+ assert.equal(resolveTodaySkuFollowup('000123',followOwner,[priorClarification],new Date(NaN)),null);
+ assert.equal(resolveTodaySkuFollowup('000123',followOwner,[priorClarification,{created_at:priorClarification.created_at}],now),null);
+ assert.equal(resolveTodaySkuFollowup('000123',followOwner,[priorClarification,{created_at:'broken'}],now),null);
+ assert.equal(resolveTodaySkuFollowup('000123',followOwner,[{...priorClarification,state:'processing'},priorClarification],now),null);
+ assert.equal(resolveTodaySkuFollowup('000123 and 456',followOwner,[priorClarification],now),null);
+ assert.equal(resolveTodaySkuFollowup('000123',followOwner,[priorClarification,{created_at:'2026-12-14T23:59:00Z'}],now)?.kind,'count');
 });
