@@ -16,6 +16,7 @@ import {personalWeeklyHoursIntent,readPersonalWeeklyHours,personalHoursReply} fr
 import {originalCopyStatusQuestion,readOriginalCopyStatus,type OriginalCopyStatusAnswer} from './ww-ai-copy-status-followup';
 import {workResumeQuestion,readSavedCopyWork,type SavedWorkResume,type ResumeCandidate} from './ww-ai-work-resume';
 import {resumeStatusSelection,readSelectedSavedCopyStatus,readNaturalSavedCopyStatus} from './ww-ai-resume-status';
+import {readStatusFollowups} from './ww-ai-followup-resume';
 import {naturalResumeStatusQuestion,proposeOlderSavedCopy} from './ww-ai-resume-interpretation';
 import {readMediaCapacity} from './ww-ai-media-capacity';
 import {readDatabaseSize} from './ww-ai-database-size';
@@ -445,11 +446,17 @@ async function verifyRetainedNativeSource(a:Actor,req:Request,type:string,id:str
 }
 async function actorSavedCopyWork(a:Actor,b:Record<string,unknown>,req:Request,deadline:number,voiceAskedAt?:string){
   const type=text(b.entityType,20),id=text(b.entityId,100),sessionHash=aiSessionHash(req);
-  return readSavedCopyWork({actorId:a.id,sessionHash,entityType:type,entityId:id,currentRequestId:String(b.id),
-    isTest:b.isTest===true||/^ww-ai-verification-/i.test(a.id),language:b.language==='es'?'es':'en',deadline,voiceAskedAt},{
-    query:(sql,args)=>pool().query(sql,args),
-    authorize:candidate=>verifyRetainedNativeSource(a,req,type,id,candidate,true)
+  const input={actorId:a.id,sessionHash,entityType:type,entityId:id,currentRequestId:String(b.id),
+    isTest:b.isTest===true||/^ww-ai-verification-/i.test(a.id),language:b.language==='es'?'es' as const:'en' as const,deadline,voiceAskedAt};
+  const originals=await readSavedCopyWork(input,{
+    query:(sql,args)=>pool().query(sql,args),authorize:candidate=>verifyRetainedNativeSource(a,req,type,id,candidate,true)
   });
+  const followups=await readStatusFollowups(input,{
+    query:(sql,args)=>pool().query(sql,args),
+    authorizeQuestion:source=>verifyRetainedNativeSource(a,req,type,id,source,false),
+    authorizeOriginal:source=>verifyRetainedNativeSource(a,req,type,id,source,true)
+  });
+  return {reply:originals.reply+'\n\n'+followups.reply,workResume:{...originals.workResume,statusFollowups:followups.statusFollowups}};
 }
 async function actorSelectedSavedCopyStatus(a:Actor,b:Record<string,unknown>,req:Request,selection:NonNullable<ReturnType<typeof resumeStatusSelection>>,deadline:number,voiceAskedAt?:string){
   const type=text(b.entityType,20),id=text(b.entityId,100);

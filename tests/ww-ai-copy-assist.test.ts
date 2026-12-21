@@ -27,7 +27,7 @@ function preflight(){
     scope:{resend:'unverified',combinedOrders:'unverified',documentBarcode:'unverified'},
     readOnly:true,postagePurchased:false,printQueued:false,physicalPrintVerified:false};
 }
-async function fixture(options:{referenceMode?:'outage'|'source-change'|'invalid';lostAck?:boolean;failFinalReply?:boolean}={}){
+async function fixture(options:{referenceMode?:'outage'|'source-change'|'invalid';holdReference?:boolean;lostAck?:boolean;failFinalReply?:boolean}={}){
   Object.assign(process.env,{NODE_ENV:'test',SESSION_SECRET:secret,OPENAI_API_KEY:'synthetic-never-live',WW_AI_OPS_READ_KEY:'synthetic-read-only',WW_AI_PROXY_SECRET:'synthetic-proxy-only'});
   const db=new PGlite(),events:string[]=[];
   await db.exec('CREATE TABLE "User"(id text PRIMARY KEY,name text,role text,"preferredLang" text,"pinHash" text,active boolean);CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
@@ -49,6 +49,8 @@ async function fixture(options:{referenceMode?:'outage'|'source-change'|'invalid
   };
   installAiTestPool({query,connect:async()=>({query,release(){}})} as unknown as Pool);
   let referenceCalls=0;
+  let releaseReference=()=>{},markReference=()=>{};
+  const referenceGate=new Promise<void>(resolve=>{releaseReference=resolve;}),referenceReady=new Promise<void>(resolve=>{markReference=resolve;});
   const originalFetch=globalThis.fetch,calls={semantic:0,genericModel:0,printers:0,preflight:0,posts:0,gets:0,ops:0,unmocked:0};
   const claimsSeen:ReturnType<typeof verifyShippingCopyTicket>[]=[];
   globalThis.fetch=async(input,init)=>{
@@ -56,7 +58,7 @@ async function fixture(options:{referenceMode?:'outage'|'source-change'|'invalid
     if(url.origin==='https://api.openai.com'&&url.pathname==='/v1/responses'){
       assert.equal(init?.method,'POST');const body=JSON.parse(String(init.body));
       if(body.text?.format?.name==='wild_wolf_saved_copy_reference'){
-        referenceCalls++;assert.equal(body.store,false);assert.equal(body.tools,undefined);
+        referenceCalls++;markReference();if(options.holdReference)await referenceGate;assert.equal(body.store,false);assert.equal(body.tools,undefined);
         const supplied=JSON.parse(body.input[0].content[0].text);
         assert.deepEqual(Object.keys(supplied),['currentQuestion','savedList']);assert.equal(supplied.savedList.entries.length,2);
         assert.equal(supplied.savedList.providerQueried,false);assert.equal(JSON.stringify(supplied).includes('sessionHash'),false);
@@ -124,7 +126,7 @@ async function fixture(options:{referenceMode?:'outage'|'source-change'|'invalid
   };
   const request=(changes:Record<string,unknown>={})=>({id:randomUUID(),entityType:'general',entityId:'warehouse',message:EN,language:'en',isTest:false,shippingRoute:{...route},...changes});
   const count=async(table:string,id:string)=>(await db.query<{n:number}>('SELECT count(*)::int AS n FROM '+table+' WHERE '+(table==='ww_ai_audit'?'entity_id':'request_id')+'=$1',[id])).rows[0].n;
-  return {db,calls,events,claimsSeen,call,request,count,getReferenceCalls:()=>referenceCalls,setOpsOutage:()=>{failOps=true;},close:async()=>{globalThis.fetch=originalFetch;await db.close();assert.equal(calls.unmocked,0);}};
+  return {db,calls,events,claimsSeen,call,request,count,getReferenceCalls:()=>referenceCalls,waitReference:()=>referenceReady,releaseReference:()=>releaseReference(),setOpsOutage:()=>{failOps=true;},close:async()=>{globalThis.fetch=originalFetch;await db.close();assert.equal(calls.unmocked,0);}};
 }
 test('typed English label and Spanish slip copies use deterministic receipts with committed grants and no final model',async()=>{
   const f=await fixture();
@@ -284,6 +286,61 @@ test('natural saved status invalid model outage and changed list never fall thro
    assert.equal(r.body.originalCopyStatus.status,mode==='source-change'?'unavailable':'clarification',mode);assert.deepEqual(f.calls,before,mode);assert.equal(f.getReferenceCalls(),1);
    const jobs=(await f.db.query<{status:string}>("SELECT status FROM ww_ai_model_usage WHERE operation='saved_copy_reference' AND entity_id=$1",[question.id])).rows;
    assert.equal(jobs.length,1);assert.equal(jobs[0].status,mode==='outage'?'failed':'complete');assert.equal(await f.count('ww_ai_shipping_copy_authorizations',question.id),0);
+  }finally{await f.close();}
+ }
+});
+
+test('followup resume typed reload recovers a pending native question without treating its model record as worker or queue success',async()=>{
+ const f=await fixture({holdReference:true});let pending:ReturnType<typeof f.call>|undefined;
+ try{
+  await f.call(f.request());await f.call(f.request({message:ES}));await f.call(f.request({message:'Where did we leave off?'}));
+  const question=f.request({message:'Can you check on the older label from that list?'});pending=f.call(question);
+  await Promise.race([f.waitReference(),pending.then(()=>{throw Error('Synthetic reference request ended before its latch');})]);
+  const before={...f.calls},refs=f.getReferenceCalls(),jobs=(await f.db.query<{n:number}>('SELECT count(*)::int AS n FROM ww_ai_model_usage')).rows[0].n;
+  const r=await f.call(f.request({message:'Where did we leave off?'}));assert.equal(r.response.status,200,JSON.stringify(r.body));
+  const saved=r.body.workResume.statusFollowups;assert.equal(saved.status,'available');assert.equal(saved.entries.length,1);
+  const e=saved.entries[0];assert.equal(e.questionRequestId,question.id);assert.equal(e.sourceKind,'typed');assert.equal(e.excerpt,question.message);
+   assert.equal(e.processingState,'pending');assert.equal(e.modelState,'started');assert.equal(e.answerStatus,'unverified');assert.equal(e.originalRequestId,undefined);
+  assert.equal(saved.workerLivenessVerified,false);assert.equal(saved.providerQueried,false);assert.equal(saved.physicalPrintVerified,false);
+  assert.equal(r.body.workResume.entries.length,2);assert.equal(r.body.workResume.entries.some((e:{requestId:string})=>e.requestId===question.id),false);
+  assert.deepEqual(f.calls,before);assert.equal(f.getReferenceCalls(),refs);assert.equal((await f.db.query<{n:number}>('SELECT count(*)::int AS n FROM ww_ai_model_usage')).rows[0].n,jobs);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',question.id),0);
+ }finally{f.releaseReference();if(pending)await pending;await f.close();}
+});
+
+test('followup resume typed completed question returns a dated validated original snapshot and caches recovery without another check',async()=>{
+ const f=await fixture();
+ try{
+  const original=f.request();await f.call(original);await f.call(f.request({message:ES}));await f.call(f.request({message:'Where did we leave off?'}));
+  const question=f.request({message:'Can you check on the older label from that list?'}),answer=await f.call(question);assert.equal(answer.body.originalCopyStatus.status,'queued');
+  const before={...f.calls},refs=f.getReferenceCalls(),source=(await f.db.query('SELECT * FROM ww_ai_chat_requests WHERE id=$1',[question.id])).rows[0];
+  const request=f.request({message:'Resume my work'}),r=await f.call(request),saved=r.body.workResume.statusFollowups;
+  assert.equal(saved.status,'available');assert.equal(saved.entries[0].questionRequestId,question.id);assert.equal(saved.entries[0].answerStatus,'queued');
+  assert.equal(saved.entries[0].originalRequestId,original.id);assert.equal(saved.entries[0].originalSourceKind,'typed');assert.equal(saved.entries[0].originalCheckedAt,answer.body.originalCopyStatus.checkedAt);
+  assert.equal(saved.entries[0].processingState,'complete');assert.equal(saved.entries[0].modelState,'complete');assert.ok(saved.entries[0].answerRecordedAt);
+  assert.deepEqual(f.calls,before);assert.equal(f.getReferenceCalls(),refs);assert.deepEqual((await f.db.query('SELECT * FROM ww_ai_chat_requests WHERE id=$1',[question.id])).rows[0],source);
+  const again=await f.call(request);assert.deepEqual(again.body.workResume.statusFollowups,saved);assert.deepEqual(f.calls,before);assert.equal(f.getReferenceCalls(),refs);
+ }finally{await f.close();}
+});
+
+test('followup resume typed malformed revoked failed and other scope records cannot promote an old answer to current authority',async()=>{
+ for(const mode of ['malformed','revoked','failed','session','test']){
+  const f=await fixture();
+  try{
+   await f.call(f.request());await f.call(f.request({message:ES}));await f.call(f.request({message:'Where did we leave off?'}));
+   const question=f.request({message:'Can you check on the older label from that list?'});await f.call(question);
+   if(mode==='malformed')await f.db.query("UPDATE ww_ai_audit SET details=jsonb_set(details,'{originalCopyStatus,version}','99'::jsonb) WHERE action='employee_assisted' AND entity_id=$1",[question.id]);
+   if(mode==='revoked')await f.db.query('UPDATE ww_ai_shipping_copy_authorizations SET session_hash=$1 WHERE actor_id=$2',[digest(users.aOtherSession.token),users.a.id]);
+   if(mode==='failed'){
+    await f.db.query("UPDATE ww_ai_chat_requests SET state='failed' WHERE id=$1",[question.id]);
+    await f.db.query("UPDATE ww_ai_audit SET details=jsonb_set(details,'{originalCopyStatus}','null'::jsonb) WHERE action='employee_assisted' AND entity_id=$1",[question.id]);
+    await f.db.query("UPDATE ww_ai_model_usage SET status='complete' WHERE operation='saved_copy_reference' AND entity_id=$1",[question.id]);
+   }
+   const before={...f.calls},refs=f.getReferenceCalls(),r=await f.call(f.request({message:'Where did we leave off?',isTest:mode==='test'}),mode==='session'?'aOtherSession':'a');
+   assert.equal(r.response.status,200,JSON.stringify(r.body));const saved=r.body.workResume.statusFollowups;
+   if(mode==='session'||mode==='test'){assert.equal(saved.entries.length,0);assert.equal(saved.status,mode==='test'?'unavailable':'empty');}
+   else {assert.equal(saved.entries.length,1);assert.equal(saved.entries[0].answerStatus,'unverified');assert.equal(saved.entries[0].originalRequestId,undefined);if(mode==='failed'){assert.equal(saved.entries[0].processingState,'failed');assert.equal(saved.entries[0].modelState,'complete');}}
+   assert.deepEqual(f.calls,before);assert.equal(f.getReferenceCalls(),refs);
   }finally{await f.close();}
  }
 });

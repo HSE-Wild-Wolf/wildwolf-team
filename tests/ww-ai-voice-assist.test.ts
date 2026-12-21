@@ -313,6 +313,26 @@ test('natural saved status recorded Spanish reads its older voice original and r
  }finally{await f.close();}
 });
 
+test('followup resume recorded Spanish recovers the prior question and original receipt with separate ASR and cached dated recovery',async()=>{
+ const f=await fixture();
+ try{
+  const original=voiceBody(f);await f.call(original,'a','voice-reserve');await uploadVoice(f,original);f.setAsr(EN);await f.call(original,'a','voice-assist');
+  await f.call(f.request());await recordedStatusQuestion(f,'¿Dónde nos quedamos?','es');
+  const question=await recordedStatusQuestion(f,'¿Puedes revisar la etiqueta anterior de esa lista?','es');assert.equal(question.body.originalCopyStatus.status,'queued');
+  const prior=(await f.db.query('SELECT * FROM ww_ai_evidence WHERE id=$1',[question.b.evidenceId])).rows[0];
+  const before={...f.calls},refs=f.getReferenceCalls(),asr=f.getAsrCalls(),raw='  ¿Dónde nos quedamos? \n';
+  const r=await recordedStatusQuestion(f,raw,'es'),saved=r.body.workResume.statusFollowups;assert.equal(saved.status,'available');
+  assert.equal(saved.entries.length,1);assert.equal(saved.entries[0].questionRequestId,question.b.id);assert.equal(saved.entries[0].sourceKind,'recorded_voice');
+  assert.equal(saved.entries[0].originalRequestId,original.id);assert.equal(saved.entries[0].originalSourceKind,'recorded_voice');assert.equal(saved.entries[0].answerStatus,'queued');
+  assert.equal(saved.entries[0].originalCheckedAt,question.body.originalCopyStatus.checkedAt);assert.equal(saved.workerLivenessVerified,false);assert.equal(saved.providerQueried,false);
+  assert.equal(r.body.transcript,raw);assert.deepEqual(f.calls,before);assert.equal(f.getReferenceCalls(),refs);assert.equal(f.getAsrCalls(),asr+1);
+  assert.deepEqual((await f.db.query('SELECT * FROM ww_ai_evidence WHERE id=$1',[question.b.evidenceId])).rows[0],prior);
+  assert.equal(r.body.workResume.entries.some((e:{requestId:string})=>e.requestId===question.b.id),false);assert.equal(await f.count('ww_ai_shipping_copy_authorizations',r.b.id),0);
+  const status=await f.call(r.b,'a','voice-status');assert.deepEqual(status.body.workResume.statusFollowups,saved);assert.equal(status.body.transcript,raw);
+  assert.deepEqual(f.calls,before);assert.equal(f.getReferenceCalls(),refs);assert.equal(f.getAsrCalls(),asr+1);
+ }finally{await f.close();}
+});
+
 test('voice test transport retains final server ASR, ignores supplied text, and status/archive paths never execute',async()=>{
  const f=await fixture();
  try{
