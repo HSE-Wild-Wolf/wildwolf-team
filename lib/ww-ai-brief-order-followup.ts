@@ -7,7 +7,7 @@ type Input={requestId:string;actorId:string;sessionHash:string;entityType:string
 type Dependencies={query:(sql:string,args:unknown[])=>Promise<{rows:Record<string,unknown>[]}>,authorizeCurrent:()=>Promise<boolean>;
   authorizeSource:(source:ResumeCandidate)=>Promise<boolean>;now?:()=>number};
 export type BriefOrderFollowup={reply:string;orderBriefFollowup:{version:1;source:'retained_native_operations_brief';requestId:string;
-  status:'available'|'clarification'|'unavailable';kind:Kind|null;checkedAt:string;sourceBriefRequestId?:string;sourceKind?:'typed'|'recorded_voice';
+  status:'available'|'clarification'|'unavailable';kind:Kind|null;checkedAt:string;sourceBriefRequestId?:string;sourceFollowupRequestId?:string;sourceKind?:'typed'|'recorded_voice';
   orders?:OrderSnapshot;sourceAnswerRecordedAt?:string;reason?:'fresh_request'|'no_compatible_brief'|'source_unverified'|'budget'|'source_unavailable';
   providerQueried:false;modelCalled:false;atomicAcrossRecords:false;newAction:false}};
 const object=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
@@ -29,8 +29,9 @@ export function briefOrderFollowupQuestion(message:string):Kind|null{
   return kind&&fresh?'fresh':kind;
 }
 // Select the immediate actor-owned native turn, including pending voice turns
-// and incompatible sessions/contexts/tests. Never reach past one to an old brief.
-const query=[
+// and incompatible sessions/contexts/tests. An available follow-up can identify
+// exactly one original brief; no recursive ancestry lookup or turn skipping.
+const nativeTurns=[
  'WITH asked AS (SELECT CASE WHEN $6::text IS NULL THEN (SELECT c.created_at FROM ww_ai_chat_requests c WHERE c.id=$5::uuid AND c.actor_id=$1',
  'AND c.entity_type=$3 AND c.entity_id=$4 AND c.is_test=false) ELSE (SELECT r.created_at FROM ww_ai_audit r',
  "WHERE r.action='voice_request_reserved' AND r.actor_id=$1 AND r.entity_id=$5::text AND r.details->>'sessionHash'=$2",
@@ -42,10 +43,24 @@ const query=[
  "UNION ALL SELECT r.entity_id,r.actor_id,r.details->>'entityType',r.details->>'entityId',CASE r.details->>'isTest' WHEN 'true' THEN true WHEN 'false' THEN false ELSE null END,",
  "c.message,coalesce(c.state,'pending'),r.created_at,c.updated_at,bound.details FROM ww_ai_audit r LEFT JOIN ww_ai_chat_requests c ON c.id::text=r.entity_id AND c.actor_id=r.actor_id",
  "LEFT JOIN LATERAL (SELECT a.details FROM ww_ai_audit a WHERE a.action='assist_caller_bound' AND a.actor_id=r.actor_id AND a.entity_id=r.entity_id ORDER BY a.id ASC LIMIT 1) bound ON true",
- "WHERE r.action='voice_request_reserved' AND r.actor_id=$1), recent AS (SELECT t.*,a.at AS cutoff_at FROM turns t CROSS JOIN asked a",
- 'WHERE t.request_id<>$5::text AND t.started_at<=a.at ORDER BY t.started_at DESC,t.request_id DESC LIMIT 2)',
+ "WHERE r.action='voice_request_reserved' AND r.actor_id=$1)"
+].join(' ');
+const immediateRecent=[
+ 'recent AS (SELECT t.*,a.at AS cutoff_at FROM turns t CROSS JOIN asked a',
+ 'WHERE t.request_id<>$5::text AND t.started_at<=a.at ORDER BY t.started_at DESC,t.request_id DESC LIMIT 2)'
+].join(' ');
+// Both identifiers are explicit: the selected immediate parent and its original
+// brief. The parent's native start is the DB-precision completion cutoff.
+const originalRecent=[
+ 'recent AS (SELECT t.*,p.started_at AS cutoff_at FROM turns t JOIN turns p ON p.request_id=$8::text CROSS JOIN asked a',
+ 'WHERE t.request_id=$7::text AND t.request_id<>p.request_id AND p.started_at<a.at',
+ 'AND (SELECT count(*) FROM turns own WHERE own.request_id=t.request_id)=1',
+ 'AND (SELECT count(*) FROM turns own WHERE own.request_id=p.request_id)=1)'
+].join(' ');
+const nativeProjection=[
  'SELECT t.*,t.started_at<t.cutoff_at AS before_current,(SELECT count(*) FROM recent same WHERE same.started_at=t.started_at)=1 AS unique_start,',
- 'saved.answer_mode,saved.snapshot,saved.answer_at,usage.status AS usage_status,usage.usage,',
+ 'saved.answer_mode,saved.snapshot,saved.followup_snapshot,saved.answer_at,usage.status AS usage_status,usage.usage,',
+ ' (saved.answer_at>=t.started_at AND t.updated_at>=t.started_at AND saved.answer_at<t.cutoff_at AND t.updated_at<t.cutoff_at) AS answer_before_current,',
  '(saved.answer_at<t.cutoff_at AND t.updated_at<t.cutoff_at AND usage.created_at>=t.started_at AND usage.completed_at>=usage.created_at AND usage.completed_at<=saved.answer_at) AS completed_before_current,',
  'EXISTS(SELECT 1 FROM ww_ai_shipping_copy_authorizations g WHERE g.request_id::text=t.request_id) AS has_copy_grant',
  'FROM recent t LEFT JOIN LATERAL (SELECT a.created_at AS answer_at,a.details->>\'answerMode\' AS answer_mode,',
@@ -54,18 +69,29 @@ const query=[
  "'timeZone',a.details->'operationsBrief'->'timeZone','dayAtCompletion',a.details->'operationsBrief'->'dayAtCompletion','dayChangedDuringRead',a.details->'operationsBrief'->'dayChangedDuringRead',",
  "'status',a.details->'operationsBrief'->'status','coverage',a.details->'operationsBrief'->'coverage','orders',a.details->'operationsBrief'->'orders',",
  "'ordersUnavailableReason',a.details->'operationsBrief'->'ordersUnavailableReason','atomicAcrossSources',a.details->'operationsBrief'->'atomicAcrossSources',",
- "'workerLivenessVerified',a.details->'operationsBrief'->'workerLivenessVerified','physicalPrintVerified',a.details->'operationsBrief'->'physicalPrintVerified','actionsExecuted',a.details->'operationsBrief'->'actionsExecuted') AS snapshot",
+ "'workerLivenessVerified',a.details->'operationsBrief'->'workerLivenessVerified','physicalPrintVerified',a.details->'operationsBrief'->'physicalPrintVerified','actionsExecuted',a.details->'operationsBrief'->'actionsExecuted') AS snapshot,",
+ "jsonb_build_object('version',a.details->'orderBriefFollowup'->'version','source',a.details->'orderBriefFollowup'->'source','requestId',a.details->'orderBriefFollowup'->'requestId',",
+ "'status',a.details->'orderBriefFollowup'->'status','kind',a.details->'orderBriefFollowup'->'kind','checkedAt',a.details->'orderBriefFollowup'->'checkedAt',",
+ "'sourceBriefRequestId',a.details->'orderBriefFollowup'->'sourceBriefRequestId','sourceFollowupRequestId',a.details->'orderBriefFollowup'->'sourceFollowupRequestId','sourceKind',a.details->'orderBriefFollowup'->'sourceKind',",
+ "'orders',a.details->'orderBriefFollowup'->'orders','sourceAnswerRecordedAt',a.details->'orderBriefFollowup'->'sourceAnswerRecordedAt','reason',a.details->'orderBriefFollowup'->'reason',",
+ "'providerQueried',a.details->'orderBriefFollowup'->'providerQueried','modelCalled',a.details->'orderBriefFollowup'->'modelCalled','atomicAcrossRecords',a.details->'orderBriefFollowup'->'atomicAcrossRecords','newAction',a.details->'orderBriefFollowup'->'newAction') AS followup_snapshot",
  "FROM ww_ai_audit a WHERE a.action='employee_assisted' AND a.actor_id=t.actor_id AND a.entity_id=t.request_id AND a.details->>'entityType'=t.entity_type AND a.details->>'entityId'=t.entity_id ORDER BY a.id DESC LIMIT 1) saved ON true",
  "LEFT JOIN LATERAL (SELECT u.status,u.usage,u.created_at,u.completed_at FROM ww_ai_model_usage u WHERE u.actor_id=t.actor_id AND u.entity_id=t.request_id AND u.operation='assist' ORDER BY u.id DESC LIMIT 1) usage ON true",
  'ORDER BY t.started_at DESC,t.request_id DESC'
 ].join(' ');
-function qualify(row:Record<string,unknown>,input:Input){
-  if(!uuid(row.request_id)||row.actor_id!==input.actorId||row.entity_type!==input.entityType||row.entity_id!==input.entityId||row.is_test!==false||row.state!=='complete'||
-    row.before_current!==true||row.unique_start!==true||row.completed_before_current!==true||row.has_copy_grant!==false||!object(row.caller_scope)||row.caller_scope.sessionHash!==input.sessionHash||
-    typeof row.message!=='string'||!operationsBriefQuestion(row.message)||row.answer_mode!=='operations_brief'||row.usage_status!=='complete'||!object(row.usage)||
-    row.usage.deterministicOperationsBrief!==true||row.usage.modelCalls!==0||!stamp(row.started_at)||!stamp(row.updated_at)||!stamp(row.cutoff_at)||!stamp(row.answer_at)||!object(row.snapshot))return null;
+const query=nativeTurns+', '+immediateRecent+' '+nativeProjection;
+const originalQuery=nativeTurns+', '+originalRecent+' '+nativeProjection;
+function nativeSource(row:Record<string,unknown>,input:Input):ResumeCandidate|null{
+  if(!uuid(row.request_id)||row.request_id===input.requestId||row.actor_id!==input.actorId||row.entity_type!==input.entityType||row.entity_id!==input.entityId||row.is_test!==false||row.state!=='complete'||
+    row.before_current!==true||row.unique_start!==true||row.has_copy_grant!==false||!object(row.caller_scope)||row.caller_scope.sessionHash!==input.sessionHash||
+    typeof row.message!=='string'||!stamp(row.started_at)||!stamp(row.updated_at)||!stamp(row.cutoff_at)||!stamp(row.answer_at))return null;
   const scope=row.caller_scope,kind=scope.mode==='copy_capable'&&!scope.voiceSource?'typed':scope.mode==='voice_copy_capable'&&object(scope.voiceSource)?'recorded_voice':null;
-  if(!kind)return null;
+  return kind?{requestId:row.request_id,kind,message:row.message,scope}:null;
+}
+function qualify(row:Record<string,unknown>,input:Input){
+  const source=nativeSource(row,input);
+  if(!source||row.completed_before_current!==true||!operationsBriefQuestion(source.message)||row.answer_mode!=='operations_brief'||row.usage_status!=='complete'||!object(row.usage)||
+    row.usage.deterministicOperationsBrief!==true||row.usage.modelCalls!==0||!object(row.snapshot))return null;
   const s=row.snapshot;
   if(s.version!==1||s.source!=='supported_wild_wolf_operations'||s.requestId!==row.request_id||!iso(s.requestedAt)||!iso(s.checkedAt)||s.requestedAt>s.checkedAt||
     s.timeZone!=='America/New_York'||s.day!==eastern(s.requestedAt)||s.dayAtCompletion!==eastern(s.checkedAt)||s.dayChangedDuringRead!==(s.day!==s.dayAtCompletion)||
@@ -74,12 +100,26 @@ function qualify(row:Record<string,unknown>,input:Input){
   const parsed=operationsBriefOrderSnapshotSchema.safeParse(s.orders);if(!parsed.success)return null;
   const orders=parsed.data,n=orders.counts;
   if(orders.date!==s.day||n.allOrders!==n.notCancelledOrders+n.cancelledOrders+n.unknownStatusOrders)return null;
-  const source:ResumeCandidate={requestId:row.request_id,kind,message:row.message,scope};
   return {source,orders,answerAt:stamp(row.answer_at)!,proof:JSON.stringify(row)};
+}
+function qualifyFollowup(row:Record<string,unknown>,input:Input){
+  const source=nativeSource(row,input),s=row.followup_snapshot;
+  if(!source||row.answer_before_current!==true||row.answer_mode!=='operations_brief_order_followup'||!object(s))return null;
+  const kind=briefOrderFollowupQuestion(source.message);
+  if(!kind||kind==='fresh'||s.kind!==kind||s.version!==1||s.source!=='retained_native_operations_brief'||s.requestId!==source.requestId||s.status!=='available'||!iso(s.checkedAt)||
+    !uuid(s.sourceBriefRequestId)||s.sourceBriefRequestId===source.requestId||s.sourceBriefRequestId===input.requestId||!['typed','recorded_voice'].includes(String(s.sourceKind))||!iso(s.sourceAnswerRecordedAt)||
+    s.reason!=null||s.providerQueried!==false||s.modelCalled!==false||s.atomicAcrossRecords!==false||s.newAction!==false||
+    s.sourceFollowupRequestId!=null&&(!uuid(s.sourceFollowupRequestId)||[input.requestId,source.requestId,s.sourceBriefRequestId].includes(s.sourceFollowupRequestId)))return null;
+  const parsed=operationsBriefOrderSnapshotSchema.safeParse(s.orders);if(!parsed.success)return null;
+  const orders=parsed.data,n=orders.counts;if(n.allOrders!==n.notCancelledOrders+n.cancelledOrders+n.unknownStatusOrders)return null;
+  return {source,originalId:s.sourceBriefRequestId,originalKind:s.sourceKind,originalAnswerAt:s.sourceAnswerRecordedAt,orders};
+}
+function agrees(parent:NonNullable<ReturnType<typeof qualifyFollowup>>,original:NonNullable<ReturnType<typeof qualify>>){
+  return parent.originalId===original.source.requestId&&parent.originalKind===original.source.kind&&parent.originalAnswerAt===original.answerAt&&JSON.stringify(parent.orders)===JSON.stringify(original.orders);
 }
 export async function readBriefOrderFollowup(input:Input,deps:Dependencies):Promise<BriefOrderFollowup>{
   const clock=deps.now||Date.now,kind=briefOrderFollowupQuestion(input.message),es=input.language==='es',hasTime=()=>Number.isFinite(input.deadline)&&input.deadline-clock()>1500;
-  function answer(status:BriefOrderFollowup['orderBriefFollowup']['status'],reason?:BriefOrderFollowup['orderBriefFollowup']['reason'],value?:NonNullable<ReturnType<typeof qualify>>):BriefOrderFollowup{
+  function answer(status:BriefOrderFollowup['orderBriefFollowup']['status'],reason?:BriefOrderFollowup['orderBriefFollowup']['reason'],value?:NonNullable<ReturnType<typeof qualify>> & {parentId?:string}):BriefOrderFollowup{
     let reply=reason==='fresh_request'?(es?'Para un conteo nuevo o de otra fecha, pide un nuevo resumen de operaciones. No reutilicé un conteo guardado.':'For a fresh count or another date, ask for a new operations brief. I did not reuse a saved count.'):
       es?'No pude verificar un resumen de operaciones inmediatamente anterior en esta conversación. Pide: “Dame mi resumen de operaciones de hoy”.':'I could not verify an immediately preceding operations brief in this conversation. Ask: “Give me my operations brief for today”.';
     if(value){const o=value.orders,n=o.counts,base=(es?'Del resumen guardado para ':'From the saved brief for ')+o.date+' ('+o.timeZone+'): ';
@@ -90,7 +130,7 @@ export async function readBriefOrderFollowup(input:Input,deps:Dependencies):Prom
         (es?'. Es una instantánea guardada, no un conteo nuevo. Son pedidos creados en esa fecha, no unidades, producción, inventario ni todos los canales. La cobertura actual de TikTok no está verificada.':'. This is a saved snapshot, not a fresh count. These are orders created on that date, not units, production, inventory or all channels. Current marketplace sync completeness is unverified.');
     }
     return {reply,orderBriefFollowup:{version:1,source:'retained_native_operations_brief',requestId:input.requestId,status,kind,checkedAt:new Date(clock()).toISOString(),
-      ...(value?{sourceBriefRequestId:value.source.requestId,sourceKind:value.source.kind,orders:value.orders,sourceAnswerRecordedAt:value.answerAt}:{reason}),providerQueried:false,modelCalled:false,atomicAcrossRecords:false,newAction:false}};
+      ...(value?{sourceBriefRequestId:value.source.requestId,...(value.parentId?{sourceFollowupRequestId:value.parentId}:{}),sourceKind:value.source.kind,orders:value.orders,sourceAnswerRecordedAt:value.answerAt}:{reason}),providerQueried:false,modelCalled:false,atomicAcrossRecords:false,newAction:false}};
   }
   if(kind==='fresh')return answer('clarification','fresh_request');
   if(!kind||!['typed','recorded_voice'].includes(input.sourceKind)||input.isTest||!input.actorId||!input.entityId||!['general','work_order'].includes(input.entityType)||input.entityType==='general'&&input.entityId!=='warehouse'||
@@ -100,11 +140,33 @@ export async function readBriefOrderFollowup(input:Input,deps:Dependencies):Prom
     if(!hasTime())return answer('unavailable','budget');if(!await allowed())return answer('unavailable',hasTime()?'source_unavailable':'budget');
     const args=[input.actorId,input.sessionHash,input.entityType,input.entityId,input.requestId,input.voiceAskedAt??null],rows=(await deps.query(query,args)).rows;
     if(!hasTime())return answer('unavailable','budget');if(!rows.length)return answer('clarification','no_compatible_brief');
-    const value=qualify(rows[0],input);if(!value)return answer('clarification','source_unverified');
-    const authorized=await deps.authorizeSource(value.source);if(!hasTime())return answer('unavailable','budget');if(!authorized)return answer('clarification','source_unverified');
+    let value: (NonNullable<ReturnType<typeof qualify>> & {parentId?:string})|null=qualify(rows[0],input);
+    const parent=value?null:qualifyFollowup(rows[0],input);
+    if(!value&&!parent)return answer('clarification','source_unverified');
+    const retainedAllowed=async(source:ResumeCandidate)=>{const ok=await deps.authorizeSource(source);return hasTime()&&ok;};
+    let originals:Record<string,unknown>[]|null=null;
+    if(parent){
+      if(!await retainedAllowed(parent.source))return answer(hasTime()?'clarification':'unavailable',hasTime()?'source_unverified':'budget');
+      originals=(await deps.query(originalQuery,[...args,parent.originalId,parent.source.requestId])).rows;
+      if(!hasTime())return answer('unavailable','budget');
+      const original=originals.length===1?qualify(originals[0],input):null;
+      if(!original||!agrees(parent,original))return answer('clarification','source_unverified');
+      value={...original,parentId:parent.source.requestId};
+    }
+    if(!value)return answer('clarification','source_unverified');
+    if(!await retainedAllowed(value.source))return answer(hasTime()?'clarification':'unavailable',hasTime()?'source_unverified':'budget');
     const again=(await deps.query(query,args)).rows;if(!hasTime())return answer('unavailable','budget');
-    if(!again.length||!qualify(again[0],input)||JSON.stringify(again)!==JSON.stringify(rows))return answer('clarification','source_unverified');
-    const stillAuthorized=await deps.authorizeSource(value.source);if(!hasTime())return answer('unavailable','budget');if(!stillAuthorized)return answer('clarification','source_unverified');
+    if(!again.length||JSON.stringify(again)!==JSON.stringify(rows))return answer('clarification','source_unverified');
+    if(parent){
+      const parentAgain=qualifyFollowup(again[0],input);
+      if(!parentAgain)return answer('clarification','source_unverified');
+      const rootAgain=(await deps.query(originalQuery,[...args,parent.originalId,parent.source.requestId])).rows;
+      if(!hasTime())return answer('unavailable','budget');
+      const originalAgain=rootAgain.length===1?qualify(rootAgain[0],input):null;
+      if(!originalAgain||!agrees(parentAgain,originalAgain)||JSON.stringify(rootAgain)!==JSON.stringify(originals))return answer('clarification','source_unverified');
+      if(!await retainedAllowed(parent.source))return answer(hasTime()?'clarification':'unavailable',hasTime()?'source_unverified':'budget');
+    }else if(!qualify(again[0],input))return answer('clarification','source_unverified');
+    if(!await retainedAllowed(value.source))return answer(hasTime()?'clarification':'unavailable',hasTime()?'source_unverified':'budget');
     if(!await allowed())return answer('unavailable',hasTime()?'source_unavailable':'budget');
     return answer('available',undefined,value);
   }catch{return answer('unavailable',hasTime()?'source_unavailable':'budget');}
