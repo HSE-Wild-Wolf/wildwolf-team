@@ -379,6 +379,28 @@ async function previewCopyIntent(a:Actor,b:Record<string,unknown>,spokenDigits=f
     return json({plan,executionEnabled:false,printQueued:false,postagePurchased:false,physicalPrintVerified:false});
   }catch(e){await pool().query("UPDATE ww_ai_model_usage SET status='failed',completed_at=now() WHERE id=$1",[job]);throw e;}
 }
+async function typedCopyStatus(a:Actor,b:Record<string,unknown>,req:Request){
+  ensure(uuid(b.id),'request_id','Invalid original request ID');
+  ensure(b.isTest===false&&!/^ww-ai-verification-/i.test(a.id),'shipping_copy_source','An original non-test request is required.',403);
+  const type=text(b.entityType,20),id=text(b.entityId,100),requestId=String(b.id),language=b.language==='es'?'es':'en';
+  const token=(req.headers.get('cookie')||'').match(/(?:^|;\s*)ww_ai_session=([a-f0-9]{64})(?:;|$)/)?.[1]||'';
+  const source=(await pool().query(`SELECT c.actor_id,c.entity_type,c.entity_id,c.is_test,
+    (SELECT a.details FROM ww_ai_audit a WHERE a.action='assist_caller_bound' AND a.actor_id=c.actor_id AND a.entity_id=c.id::text ORDER BY a.created_at ASC,a.id ASC LIMIT 1) AS caller_scope
+    FROM ww_ai_chat_requests c WHERE c.id=$1`,[requestId])).rows[0];
+  ensure(source&&source.actor_id===a.id&&source.entity_type===type&&source.entity_id===id&&source.is_test===false&&
+    source.caller_scope?.mode==='copy_capable'&&!source.caller_scope.voiceSource&&source.caller_scope.sessionHash===digest(token),
+    'caller_conflict','Use the original request, employee and browser session to check its status.',409);
+  const actions=copyActions({database:{query:(sql,args)=>pool().query(sql,args)},transaction:run=>transaction(c=>run({query:(sql,args)=>c.query(sql,args)})),secret:()=>process.env.SESSION_SECRET});
+  const recovered=await actions.recover(requestId,a.id,digest(token),language,Date.now()+25000);
+  if(!recovered)return json({id:requestId,reply:language==='es'?'No se pudo verificar el resultado de la solicitud original. Esta consulta no volvio a enviarla.':'The original request outcome could not be verified. This check did not submit it again.',inventoryPosted:false,shippingPreflights:[],shippingCopy:{version:1,status:'unknown',requestId,orderId:null,station:null,postagePurchased:false,physicalPrintVerified:false,reconciled:true}});
+  await transaction(async c=>{
+    // This is a receipt update only: preserve the original processing/retry
+    // state, timestamps, text, evidence, model usage, grant and dispatch attempt.
+    await c.query('UPDATE ww_ai_chat_requests SET reply=$2 WHERE id=$1 AND actor_id=$3',[requestId,recovered.reply,a.id]);
+    await audit(c,a,'employee_assisted',requestId,{entityType:type,entityId:id,inventoryPosted:false,shippingPreflights:[],shippingCopy:recovered.shippingCopy,answerMode:'typed_copy_status'});
+  });
+  return json({id:requestId,...recovered,inventoryPosted:false,shippingPreflights:[]});
+}
 const VOICE_COPY_EXECUTION_ENABLED=true;
 const voiceCopyDispatchEnabled=()=>VOICE_COPY_EXECUTION_ENABLED&&typedCopyDispatchEnabled()&&process.env.WW_AI_VOICE_COPY_DISABLED!=='1';
 type VoiceSource={evidenceId:string;sourceHash:string;transcriptHash:string;targetOrderId:string|null};
@@ -822,6 +844,7 @@ export async function handleAi(req:Request) {
       const b=await input(req);
       ensure(b.actorId===undefined || b.actorId===a.id,'actor_changed','The employee changed. Sign in again / Cambió la persona. Inicia sesión otra vez.',403);
       if(['voice-reserve','voice-assist','voice-cancel','voice-status','voice-copy-preview'].includes(op))return await voiceRequest(a,b,req,op);
+      if(op==='shipping-copy-status')return await typedCopyStatus(a,b,req);
       if(op==='shipping-copy-preview')return await previewCopyIntent(a,b);
       if(op==='inventory-count-ticket')return await issueCountTicket(a,b);
       if(op==='inventory-count-push-ticket')return await issueCountPushTicket(a,b);

@@ -252,3 +252,66 @@ test('manager intent preview is semantic-only and employees cannot use the previ
     assert.equal(denied.response.status,403);assert.equal(f.calls.semantic,1);assert.equal(f.calls.posts,0);
   }finally{await f.close();}
 });
+
+
+const statusBody=(request:ReturnType<Awaited<ReturnType<typeof fixture>>['request']>,changes:Record<string,unknown>={})=>({id:request.id,entityType:request.entityType,entityId:request.entityId,isTest:false,language:'en',...changes});
+test('typed status endpoint recovers a lost acknowledgement using only its original status grant, including multi-cookie sessions',async()=>{
+ const f=await fixture({lostAck:true});try{
+  const request=f.request(),first=await f.call(request);assert.equal(first.body.shippingCopy.status,'unknown');const before={...f.calls};
+  const old=(await f.db.query<Record<string,unknown>>('SELECT message,state,updated_at,is_test FROM ww_ai_chat_requests WHERE id=$1',[request.id])).rows[0];
+  const response=await handleAi(new Request('http://localhost:3000/api/wild-wolf-ai?op=shipping-copy-status&actorId='+users.a.id,{method:'POST',headers:{origin:'http://localhost:3000',cookie:'other=x; ww_ai_session='+users.a.token+'; another=y','content-type':'application/json'},body:JSON.stringify({actorId:users.a.id,...statusBody(request),message:'A replacement request',shippingRoute:{...route,printerId:999,station:'Different station'}})}));
+  const body=await response.json();assert.equal(response.status,200,JSON.stringify(body));assert.equal(body.id,request.id);assert.equal(body.shippingCopy.status,'queued');assert.equal(body.shippingCopy.requestId,request.id);assert.equal(body.shippingCopy.station,route.station);assert.equal(body.shippingCopy.orderId,ORDER);
+  assert.equal(f.calls.gets,before.gets+1);for(const key of ['semantic','genericModel','printers','preflight','posts','ops'] as const)assert.equal(f.calls[key],before[key],key);
+  assert.equal(f.claimsSeen.at(-1)?.mode,'status');assert.equal(f.claimsSeen.at(-1)?.binding.printerId,route.printerId);
+  assert.deepEqual((await f.db.query<Record<string,unknown>>('SELECT message,state,updated_at,is_test FROM ww_ai_chat_requests WHERE id=$1',[request.id])).rows[0],old);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',request.id),1);
+ }finally{await f.close();}
+});
+test('typed status without an existing grant stays unknown and cannot create authority, submit or restart the source',async()=>{
+ const f=await fixture();try{
+  const request=f.request({shippingRoute:null});assert.equal((await f.call(request)).body.shippingCopy.status,'route_required');
+  const before={...f.calls},old=(await f.db.query('SELECT * FROM ww_ai_chat_requests WHERE id=$1',[request.id])).rows[0],audits=await f.count('ww_ai_audit',request.id);
+  const result=await f.call(statusBody(request),'a','shipping-copy-status');assert.equal(result.response.status,200);assert.equal(result.body.shippingCopy.status,'unknown');assert.equal(result.body.shippingCopy.requestId,request.id);
+  assert.deepEqual(f.calls,before);assert.equal(await f.count('ww_ai_shipping_copy_authorizations',request.id),0);assert.equal(await f.count('ww_ai_audit',request.id),audits);
+  assert.deepEqual((await f.db.query('SELECT * FROM ww_ai_chat_requests WHERE id=$1',[request.id])).rows[0],old);
+ }finally{await f.close();}
+});
+test('typed status rejects other actors, sessions, contexts, tests and missing originals before any bridge request',async()=>{
+ const f=await fixture();try{
+  const request=f.request();await f.call(request);const before={...f.calls};
+  for(const [body,user,expected] of [[statusBody(request),'b',409],[statusBody(request),'aOtherSession',409],[statusBody(request,{entityId:'elsewhere'}),'a',409],[statusBody(request,{entityType:'work_order'}),'a',409],[statusBody(request,{isTest:true}),'a',403],[statusBody(request),'verification',403],[statusBody(request,{id:randomUUID()}),'a',409]] as const)assert.equal((await f.call(body,user,'shipping-copy-status')).response.status,expected);
+  const response=await handleAi(new Request('http://localhost:3000/api/wild-wolf-ai?op=shipping-copy-status',{method:'POST',headers:{origin:'http://localhost:3000','content-type':'application/json'},body:JSON.stringify(statusBody(request))}));assert.equal(response.status,401);
+  assert.deepEqual(f.calls,before);
+ }finally{await f.close();}
+});
+test('typed status recovers after failed final reply without changing source failure, retry clock, usage or original dispatch',async()=>{
+ const f=await fixture({failFinalReply:true});try{
+  const request=f.request();assert.equal((await f.call(request)).response.status,503);
+  const old=(await f.db.query<Record<string,unknown>>('SELECT message,state,updated_at,is_test FROM ww_ai_chat_requests WHERE id=$1',[request.id])).rows[0];assert.equal(old.state,'failed');
+  const usage=(await f.db.query('SELECT * FROM ww_ai_model_usage WHERE entity_id=$1',[request.id])).rows,before={...f.calls};
+  const result=await f.call(statusBody(request,{language:'es'}),'a','shipping-copy-status');assert.equal(result.response.status,200);assert.equal(result.body.shippingCopy.status,'queued');assert.match(result.body.reply,/aceptada en la cola/);
+  assert.deepEqual((await f.db.query<Record<string,unknown>>('SELECT message,state,updated_at,is_test FROM ww_ai_chat_requests WHERE id=$1',[request.id])).rows[0],old);assert.deepEqual((await f.db.query('SELECT * FROM ww_ai_model_usage WHERE entity_id=$1',[request.id])).rows,usage);
+  assert.equal(f.calls.posts,before.posts);assert.equal(f.calls.semantic,before.semantic);assert.equal(f.calls.gets,before.gets+1);
+  assert.equal((await f.db.query<{n:number}>("SELECT count(*)::int n FROM ww_ai_audit WHERE action='shipping_copy_dispatch_attempt' AND entity_id=$1",[request.id])).rows[0].n,1);
+ }finally{await f.close();}
+});
+test('typed status preserves pending, rejected and unavailable receipt distinctions and never retries execution',async()=>{
+ const f=await fixture();try{
+  const request=f.request();await f.call(request);const before={...f.calls},mock=globalThis.fetch;
+  for(const [httpStatus,phase,printStatus,expected] of [[202,'working','not_submitted','pending'],[409,'failed','not_accepted','not_accepted'],[409,'uncertain','unknown','unknown'],[404,'failed','not_accepted','unknown']] as const){
+   globalThis.fetch=async(input,init)=>{const response=await mock(input,init);if(new URL(String(input)).pathname==='/api/assistant-copy'&&init?.method==='GET')return Response.json({id:request.id,phase,ok:false,status:httpStatus,printStatus,physicalPrintVerified:false,postagePurchased:false},{status:httpStatus});return response;};
+   const result=await f.call(statusBody(request),'a','shipping-copy-status');assert.equal(result.response.status,200);assert.equal(result.body.shippingCopy.status,expected);
+  }
+  assert.equal(f.calls.gets,before.gets+4);for(const key of ['posts','semantic','genericModel','printers','preflight','ops'] as const)assert.equal(f.calls[key],before[key]);
+ }finally{await f.close();}
+});
+test('typed status cannot use a voice or historical read-only caller record',async()=>{
+ const f=await fixture();try{
+  const request=f.request();await f.call(request);const before={...f.calls};
+  for(const mode of ['voice_copy_capable','read_only']){
+   await f.db.query("UPDATE ww_ai_audit SET details=jsonb_set(details,'{mode}',$2::jsonb) WHERE action='assist_caller_bound' AND entity_id=$1",[request.id,JSON.stringify(mode)]);
+   assert.equal((await f.call(statusBody(request),'a','shipping-copy-status')).response.status,409);
+  }
+  assert.deepEqual(f.calls,before);
+ }finally{await f.close();}
+});
