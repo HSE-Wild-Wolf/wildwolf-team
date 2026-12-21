@@ -18,6 +18,7 @@ import {originalCopyStatusQuestion,readOriginalCopyStatus,type OriginalCopyStatu
 import {workResumeQuestion,readSavedCopyWork,type SavedWorkResume,type ResumeCandidate} from './ww-ai-work-resume';
 import {resumeStatusSelection,readSelectedSavedCopyStatus,readNaturalSavedCopyStatus} from './ww-ai-resume-status';
 import {readStatusFollowups} from './ww-ai-followup-resume';
+import {operationsBriefQuestion,readOperationsBrief} from './ww-ai-operations-brief';
 import {recordedStatusKind,recordedStatusAnswerMode,enqueueRecordedStatus} from './ww-ai-recorded-status-worker';
 import {naturalResumeStatusQuestion,proposeOlderSavedCopy} from './ww-ai-resume-interpretation';
 import {readMediaCapacity} from './ww-ai-media-capacity';
@@ -499,7 +500,7 @@ async function actorNaturalSavedCopyStatus(a:Actor,b:Record<string,unknown>,req:
 const VOICE_COPY_EXECUTION_ENABLED=true;
 const voiceCopyDispatchEnabled=()=>VOICE_COPY_EXECUTION_ENABLED&&typedCopyDispatchEnabled()&&process.env.WW_AI_VOICE_COPY_DISABLED!=='1';
 type VoiceSource={evidenceId:string;sourceHash:string;transcriptHash:string;targetOrderId:string|null};
-type CopyCaller={allowShippingCopy:boolean;sessionHash:string;voiceSource?:VoiceSource;dispatchAuthority?:boolean;deadline?:number;readPriorCopyStatus?:(deadline:number)=>Promise<OriginalCopyStatusAnswer>;readSavedWork?:(deadline:number)=>Promise<SavedWorkResume>;readSelectedSavedStatus?:(selection:NonNullable<ReturnType<typeof resumeStatusSelection>>,deadline:number)=>Promise<OriginalCopyStatusAnswer>;readNaturalSavedStatus?:(message:string,deadline:number)=>Promise<OriginalCopyStatusAnswer>};
+type CopyCaller={allowShippingCopy:boolean;sessionHash:string;authorizeBrief?:()=>Promise<boolean>;voiceSource?:VoiceSource;dispatchAuthority?:boolean;deadline?:number;readPriorCopyStatus?:(deadline:number)=>Promise<OriginalCopyStatusAnswer>;readSavedWork?:(deadline:number)=>Promise<SavedWorkResume>;readSelectedSavedStatus?:(selection:NonNullable<ReturnType<typeof resumeStatusSelection>>,deadline:number)=>Promise<OriginalCopyStatusAnswer>;readNaturalSavedStatus?:(message:string,deadline:number)=>Promise<OriginalCopyStatusAnswer>};
 async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowShippingCopy:false,sessionHash:''}) {
   ensure(uuid(b.id),'request_id','Invalid question ID');
   const type=text(b.entityType,20),id=text(b.entityId,100),rawMessage=text(b.message,12000),message=caller.voiceSource?rawMessage:rawMessage.trim();
@@ -567,7 +568,20 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
     }
     if(claimed.reply){
       const saved=(await pool().query("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND entity_id=$1 AND actor_id=$2 AND details->>'entityType'=$3 AND details->>'entityId'=$4 ORDER BY created_at DESC LIMIT 1",[b.id,a.id,type,id])).rows[0]?.details;
-      return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(saved?.shippingPreflights)?saved.shippingPreflights:[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{}),...(saved?.originalCopyStatus?{originalCopyStatus:saved.originalCopyStatus}:{}),...(saved?.workResume?{workResume:saved.workResume}:{})});
+      return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(saved?.shippingPreflights)?saved.shippingPreflights:[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{}),...(saved?.originalCopyStatus?{originalCopyStatus:saved.originalCopyStatus}:{}),...(saved?.workResume?{workResume:saved.workResume}:{}),...(saved?.operationsBrief?{operationsBrief:saved.operationsBrief}:{})});
+    }
+    if(caller.readSavedWork&&caller.authorizeBrief&&operationsBriefQuestion(message)){
+      await entity(type,id);
+      job=await reserveModelJob(a,'assist',String(b.id));
+      const result=await readOperationsBrief({requestId:String(b.id),actorId:a.id,sessionHash:caller.sessionHash,entityType:type,entityId:id,isTest,language,deadline},{
+        authorize:caller.authorizeBrief,readOrders:snapshot=>customerOrderContext('How many TikTok orders today?',snapshot),readSavedWork:caller.readSavedWork
+      });
+      await transaction(async c=>{
+        await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,result.reply]);
+        await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({deterministicOperationsBrief:true,modelCalls:0})]);
+        await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,shippingPreflights:[],operationsBrief:result.operationsBrief,answerMode:'operations_brief'});
+      });
+      return json({...result,inventoryPosted:false,shippingPreflights:[]});
     }
     const selection=resumeStatusSelection(message);
     if(caller.readSelectedSavedStatus&&selection){
@@ -819,7 +833,7 @@ async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:stri
     const chat=(await pool().query("SELECT reply,state FROM ww_ai_chat_requests WHERE id=$1 AND actor_id=$2 AND entity_type=$3 AND entity_id=$4",[b.id,a.id,before.binding.entityType,before.binding.entityId])).rows[0];
     const saved=chat?.state==='complete'?(await pool().query("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND actor_id=$1 AND entity_id=$2 ORDER BY created_at DESC LIMIT 1",[a.id,b.id])).rows[0]?.details:null;
     const state=chat?.state==='complete'?'complete':chat?.state==='failed'||before.state==='failed'||!chat&&Date.now()>=Date.parse(before.binding.expiresAt)?'failed':before.state==='cancelled'?'cancelled':'pending';
-    return json({id:b.id,evidenceId:before.binding.evidenceId,...(before.message?{transcript:before.message}:{}),status:state,...(chat?.state==='complete'?{reply:chat.reply,shippingPreflights:saved?.shippingPreflights||[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{}),...(saved?.originalCopyStatus?{originalCopyStatus:saved.originalCopyStatus}:{}),...(saved?.workResume?{workResume:saved.workResume}:{})}:{})});
+    return json({id:b.id,evidenceId:before.binding.evidenceId,...(before.message?{transcript:before.message}:{}),status:state,...(chat?.state==='complete'?{reply:chat.reply,shippingPreflights:saved?.shippingPreflights||[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{}),...(saved?.originalCopyStatus?{originalCopyStatus:saved.originalCopyStatus}:{}),...(saved?.workResume?{workResume:saved.workResume}:{}),...(saved?.operationsBrief?{operationsBrief:saved.operationsBrief}:{})}:{})});
   }
   if(op==='voice-status')return await voiceStatus();
   if(op==='voice-copy-preview'){
@@ -920,7 +934,12 @@ async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:stri
     return json({id:saved.requestId,evidenceId:saved.evidenceId,transcript:original.message,transcriptionStatus:'complete',status:admitted?'pending':'failed',questionPhase:admitted?'admitted':'failed',workerLivenessVerified:false},admitted?202:200);
   }
   const response=await assist(a,{id:saved.requestId,entityType:saved.entityType,entityId:saved.entityId,message:original.message,isTest:saved.isTest,shippingRoute:saved.route,language:b.language},{
-    allowShippingCopy:true,sessionHash:identity.sessionHash,voiceSource:{evidenceId:saved.evidenceId,sourceHash:original.sourceHash!,transcriptHash:original.transcriptHash!,targetOrderId:saved.targetOrderId??null},dispatchAuthority:saved.dispatchAuthority,deadline,
+    allowShippingCopy:true,sessionHash:identity.sessionHash,
+    authorizeBrief:async()=>{
+      const current=await actor(req);if(current.id!==a.id||aiSessionHash(req)!==identity.sessionHash)return false;
+      const retained=await recordedVoice(current).read(identity);
+      return retained.state==='complete'&&retained.message===original.message&&retained.sourceHash===original.sourceHash&&retained.transcriptHash===original.transcriptHash&&isDeepStrictEqual(retained.binding,saved);
+    },voiceSource:{evidenceId:saved.evidenceId,sourceHash:original.sourceHash!,transcriptHash:original.transcriptHash!,targetOrderId:saved.targetOrderId??null},dispatchAuthority:saved.dispatchAuthority,deadline,
     readSavedWork:limit=>actorSavedCopyWork(a,{id:saved.requestId,entityType:saved.entityType,entityId:saved.entityId,isTest:saved.isTest,language:b.language},req,limit,saved.createdAt),
     readSelectedSavedStatus:(selection,limit)=>actorSelectedSavedCopyStatus(a,{id:saved.requestId,entityType:saved.entityType,entityId:saved.entityId,isTest:saved.isTest,language:b.language},req,selection,limit,saved.createdAt),
     readNaturalSavedStatus:(message,limit)=>actorNaturalSavedCopyStatus(a,{id:saved.requestId,entityType:saved.entityType,entityId:saved.entityId,isTest:saved.isTest,language:b.language},req,message,limit,saved.createdAt),
@@ -1100,7 +1119,10 @@ export async function handleAi(req:Request) {
       if(op==='process')return await processEvidence(a,b);
       if(op==='assist'){
         const token=(req.headers.get('cookie')||'').match(/(?:^|;\s*)ww_ai_session=([a-f0-9]{64})(?:;|$)/)?.[1]||'';
-        return await assist(a,b,{allowShippingCopy:true,sessionHash:digest(token),readSavedWork:limit=>actorSavedCopyWork(a,b,req,limit),readSelectedSavedStatus:(selection,limit)=>actorSelectedSavedCopyStatus(a,b,req,selection,limit),readNaturalSavedStatus:(message,limit)=>actorNaturalSavedCopyStatus(a,b,req,message,limit)});
+        return await assist(a,b,{allowShippingCopy:true,sessionHash:digest(token),authorizeBrief:async()=>{
+          const current=await actor(req);if(current.id!==a.id||aiSessionHash(req)!==digest(token))return false;
+          const retained=await typedCopySource(current,{...b,isTest:false},req);return retained.source.message===String(b.message).trim();
+        },readSavedWork:limit=>actorSavedCopyWork(a,b,req,limit),readSelectedSavedStatus:(selection,limit)=>actorSelectedSavedCopyStatus(a,b,req,selection,limit),readNaturalSavedStatus:(message,limit)=>actorNaturalSavedCopyStatus(a,b,req,message,limit)});
       }
     }
     throw new ApiError(404,'operation','This feature is not available yet / Esta función aún no está disponible.');
