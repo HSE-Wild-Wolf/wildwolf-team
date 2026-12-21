@@ -55,7 +55,9 @@ const questionQuery=[
  'ORDER BY u.created_at DESC,u.id DESC LIMIT 1) usage ON true',
  'WHERE c.actor_id=$1 AND c.entity_type=$3 AND c.entity_id=$4 AND c.is_test=false AND c.id<>$5::uuid',
  "AND bound.details->>'sessionHash'=$2 AND NOT EXISTS(SELECT 1 FROM ww_ai_shipping_copy_authorizations g WHERE g.request_id=c.id)",
- "AND (usage.id IS NOT NULL OR saved.details->>'answerMode' IN ('natural_saved_copy_status','selected_saved_copy_status','recorded_original_copy_status')))",
+ "AND (usage.id IS NOT NULL OR saved.details->>'answerMode' IN ('natural_saved_copy_status','selected_saved_copy_status','recorded_original_copy_status')",
+ "OR (bound.details->>'mode'='voice_copy_capable' AND EXISTS(SELECT 1 FROM ww_ai_audit p WHERE p.action='recorded_status_worker_prepared'",
+ "AND p.actor_id=c.actor_id AND p.entity_id=c.id::text AND p.details->>'sessionHash'=$2 AND p.details->>'entityType'=c.entity_type AND p.details->>'entityId'=c.entity_id))))",
  'SELECT questions.* FROM questions,asked WHERE started_at<asked.at ORDER BY started_at DESC,request_id DESC LIMIT 3'
 ].join(' ');
 const originalQuery=[

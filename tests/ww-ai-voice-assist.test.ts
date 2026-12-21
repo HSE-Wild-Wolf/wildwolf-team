@@ -5,6 +5,7 @@ import {randomUUID} from 'node:crypto';
 import {PGlite} from '@electric-sql/pglite';
 import type {Pool} from 'pg';
 import {handleAi,installAiTestPool} from '../lib/ww-ai-service';
+import * as aiService from '../lib/ww-ai-service';
 import {digest} from '../lib/ww-ai-rules';
 import {verifyShippingCopyTicket,issueShippingCopyTicket,normalizeShippingCopyBinding} from '../lib/ww-ai-shipping-copy';
 
@@ -27,9 +28,11 @@ function preflight(){
     scope:{resend:'unverified',combinedOrders:'unverified',documentBarcode:'unverified'},
     readOnly:true,postagePurchased:false,printQueued:false,physicalPrintVerified:false};
 }
-async function fixture(options:{referenceMode?:'outage'|'source-change'|'invalid';lostAck?:boolean;failFinalReply?:boolean;voiceReadOnlyTool?:boolean}={}){
+async function fixture(options:{referenceMode?:'outage'|'source-change'|'invalid';lostAck?:boolean;failFinalReply?:boolean;voiceReadOnlyTool?:boolean;scheduler?:'queue'|'throw'|'register_throw'|'write_fail'}={}){
   Object.assign(process.env,{NODE_ENV:'test',SESSION_SECRET:secret,OPENAI_API_KEY:'synthetic-never-live',WW_AI_OPS_READ_KEY:'synthetic-read-only',WW_AI_PROXY_SECRET:'synthetic-proxy-only'});
-  const db=new PGlite(),events:string[]=[];
+  const db=new PGlite(),events:string[]=[],callbacks:(()=>Promise<void>)[]=[];
+  const scheduler=(aiService as unknown as {installAiStatusTestScheduler?:(value:((callback:()=>Promise<void>)=>void)|undefined)=>void}).installAiStatusTestScheduler;
+  scheduler?.(options.scheduler?(callback=>{if(options.scheduler==='throw')throw Error('Synthetic admission failure');callbacks.push(callback);if(options.scheduler==='register_throw')throw Error('Synthetic uncertain admission');}):undefined);
   await db.exec('CREATE TABLE "User"(id text PRIMARY KEY,name text,role text,"preferredLang" text,"pinHash" text,active boolean);CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
   for(const name of ['20261214000000_work_order_evidence','20261214010000_ai_processing','20261215110000_live_voice_pilot','20261215130000_shipping_copy_authorization']){
     await db.exec(await readFile(new URL('../prisma/migrations/'+name+'/migration.sql',import.meta.url),'utf8'));
@@ -41,6 +44,7 @@ async function fixture(options:{referenceMode?:'outage'|'source-change'|'invalid
   let inTransaction=false,failFinal=options.failFinalReply===true,failOps=false;
   const query=async(sql:string,args:unknown[]=[])=>{
     if(sql==='BEGIN')inTransaction=true;
+    if(options.scheduler==='write_fail'&&sql.startsWith('INSERT INTO ww_ai_audit')&&args[1]==='recorded_status_worker_scheduled')throw Error('Synthetic admission ledger failure');
     if(failFinal&&sql.startsWith('UPDATE ww_ai_chat_requests SET reply=')&&calls.posts>0){failFinal=false;throw Error('Synthetic final reply write failure');}
     const result=await db.query<Record<string,any>>(sql,args);
     if(sql==='COMMIT'||sql==='ROLLBACK')inTransaction=false;
@@ -131,7 +135,7 @@ async function fixture(options:{referenceMode?:'outage'|'source-change'|'invalid
   };
   const request=(changes:Record<string,unknown>={})=>({id:randomUUID(),entityType:'general',entityId:'warehouse',message:EN,language:'en',isTest:false,shippingRoute:{...route},...changes});
   const count=async(table:string,id:string)=>(await db.query<{n:number}>('SELECT count(*)::int AS n FROM '+table+' WHERE '+(table==='ww_ai_audit'?'entity_id':'request_id')+'=$1',[id])).rows[0].n;
-  return {db,calls,events,claimsSeen,call,request,count,getReferenceCalls:()=>referenceCalls,getAsrCalls:()=>asrCalls,setAsr:(v:string)=>{asrText=v;},setOpsOutage:()=>{failOps=true;},close:async()=>{globalThis.fetch=originalFetch;await db.close();assert.equal(calls.unmocked,0);}};
+  return {db,calls,events,claimsSeen,call,request,count,callbacks,getReferenceCalls:()=>referenceCalls,getAsrCalls:()=>asrCalls,setAsr:(v:string)=>{asrText=v;},setOpsOutage:()=>{failOps=true;},close:async()=>{scheduler?.(undefined);globalThis.fetch=originalFetch;await db.close();assert.equal(calls.unmocked,0);}};
 }
 
 const wav=Buffer.concat([Buffer.from('RIFF'),Buffer.from([40,0,0,0]),Buffer.from('WAVEfmt '),Buffer.alloc(32)]);
@@ -537,5 +541,99 @@ test('historical already-issued voice request containing destination words recov
   assert.equal(await f.count('ww_ai_shipping_copy_authorizations',b.id),1);
   assert.equal((await f.db.query<{n:number}>("SELECT count(*)::int AS n FROM ww_ai_audit WHERE entity_id=$1 AND action='shipping_copy_dispatch_attempt'",[b.id])).rows[0].n,1);
   assert.equal((await f.db.query<{message:string}>('SELECT message FROM ww_ai_chat_requests WHERE id=$1',[b.id])).rows[0].message,message);
+ }finally{await f.close();}
+});
+
+async function pendingBackground(f:Awaited<ReturnType<typeof fixture>>,message='Did that print?'){
+ const b=voiceBody(f,{shippingOrderId:null,statusContinuation:'after_response_v1'});
+ assert.equal((await f.call(b,'a','voice-reserve')).response.status,201);await uploadVoice(f,b);f.setAsr(message);
+ const r=await f.call(b,'a','voice-assist');return {b,...r};
+}
+test('background native status persists same pending question, resumes before model, executes once and recovers saved dated result',async()=>{
+ const f=await fixture({scheduler:'queue'});
+ try{
+  const original=f.request();await f.call(original);const before={...f.calls};
+  const r=await pendingBackground(f);assert.equal(r.response.status,202,JSON.stringify(r.body));assert.equal(r.body.status,'pending');assert.equal(r.body.transcriptionStatus,'complete');
+  assert.equal(r.body.reply,undefined);assert.equal(r.body.shippingCopy,undefined);assert.equal(f.callbacks.length,1);assert.deepEqual(f.calls,before);
+  assert.equal((await f.db.query<{state:string}>('SELECT state FROM ww_ai_chat_requests WHERE id=$1',[r.b.id])).rows[0].state,'pending');
+  const asr=f.getAsrCalls();
+  for(const op of ['voice-assist','voice-status']){const saved=await f.call(r.b,'a',op);assert.equal(saved.body.status,'pending');assert.equal(saved.body.transcript,'Did that print?');}
+  assert.equal(f.callbacks.length,1);assert.equal(f.getAsrCalls(),asr);assert.deepEqual(f.calls,before);
+  const resumed=await f.call(f.request({message:'Where did we leave off?'}));
+  const entry=resumed.body.workResume.statusFollowups.entries.find((e:{questionRequestId:string})=>e.questionRequestId===r.b.id);
+  assert.ok(entry,JSON.stringify(resumed.body));assert.equal(entry.processingState,'pending');assert.equal(entry.modelState,'not_recorded');assert.equal(entry.answerStatus,'unverified');
+  await f.callbacks[0]();await f.callbacks[0]();
+  const saved=await f.call(r.b,'a','voice-status');assert.equal(saved.body.status,'complete',JSON.stringify(saved.body));
+  assert.equal(saved.body.originalCopyStatus.originalRequestId,original.id);assert.equal(saved.body.originalCopyStatus.status,'queued');
+  assert.equal(saved.body.shippingCopy,undefined);assert.equal(saved.body.workerLivenessVerified,false);assert.equal(f.calls.gets,before.gets+1);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',r.b.id),0);
+  const phases=(await f.db.query<{action:string}>("SELECT action FROM ww_ai_audit WHERE entity_id=$1 AND action LIKE 'recorded_status_worker_%'",[r.b.id])).rows;
+  for(const phase of ['prepared','scheduled','started'])assert.equal(phases.filter(row=>row.action==='recorded_status_worker_'+phase).length,1);
+  const calls={...f.calls};const again=await f.call(r.b,'a','voice-assist');assert.deepEqual(again.body.originalCopyStatus,saved.body.originalCopyStatus);
+  assert.deepEqual(f.calls,calls);assert.equal(f.getAsrCalls(),asr);assert.equal(f.callbacks.length,1);
+ }finally{await f.close();}
+});
+test('background native status admission failures and uncertain registration preserve failure without callback or submit replay',async()=>{
+ for(const scheduler of ['throw','register_throw','write_fail'] as const){
+  const f=await fixture({scheduler});
+  try{
+   await f.call(f.request());const before={...f.calls},r=await pendingBackground(f);assert.equal(r.body.status,'failed',JSON.stringify(r.body));
+   for(const callback of f.callbacks)await callback();const asr=f.getAsrCalls();
+   for(const op of ['voice-status','voice-assist'])assert.equal((await f.call(r.b,'a',op)).body.status,'failed');
+   assert.deepEqual(f.calls,before);assert.equal(f.getAsrCalls(),asr);assert.equal(await f.count('ww_ai_shipping_copy_authorizations',r.b.id),0);
+   assert.equal((await f.db.query<{n:number}>("SELECT count(*)::int AS n FROM ww_ai_audit WHERE entity_id=$1 AND action='recorded_status_worker_started'",[r.b.id])).rows[0].n,0);
+  }finally{await f.close();}
+ }
+});
+test('background native status requalifies source and active session before work without retry',async()=>{
+ for(const change of ['session','source']){
+  const f=await fixture({scheduler:'queue'});
+  try{
+   await f.call(f.request());const r=await pendingBackground(f);assert.equal(r.body.status,'pending');const before={...f.calls};
+   if(change==='session')await f.db.query('UPDATE "User" SET active=false WHERE id=$1',[users.a.id]);
+   else await f.db.query("UPDATE ww_ai_audit SET details=jsonb_set(details,'{sourceHash}',to_jsonb($2::text)) WHERE entity_id=$1 AND action='voice_request_transcribed'",[r.b.id,'f'.repeat(64)]);
+   await f.callbacks[0]();await f.callbacks[0]();assert.deepEqual(f.calls,before);
+   assert.equal((await f.db.query<{state:string}>('SELECT state FROM ww_ai_chat_requests WHERE id=$1',[r.b.id])).rows[0].state,'failed');
+   assert.equal(await f.count('ww_ai_shipping_copy_authorizations',r.b.id),0);
+  }finally{await f.close();}
+ }
+});
+test('background native status dropped callback expires honestly without liveness or recovery execution',async()=>{
+ const f=await fixture({scheduler:'queue'}),now=Date.now;
+ try{
+  await f.call(f.request());const r=await pendingBackground(f);assert.equal(r.body.status,'pending');const before={...f.calls},asr=f.getAsrCalls();
+  const t=now()+50000;Date.now=()=>t;
+  const status=await f.call(r.b,'a','voice-status');assert.equal(status.body.status,'failed',JSON.stringify(status.body));
+  assert.equal(status.body.questionPhase,'expired_unconfirmed');assert.equal(status.body.recordedQuestionState,'pending');assert.equal(status.body.workerLivenessVerified,false);
+  assert.deepEqual(f.calls,before);assert.equal(f.getAsrCalls(),asr);assert.equal(f.callbacks.length,1);
+  await f.callbacks[0]();assert.deepEqual(f.calls,before);
+ }finally{Date.now=now;await f.close();}
+});
+test('background native selected and natural status use only existing status/model ports and retain same question',async()=>{
+ for(const message of ['Check the first request','Can you check on the older label from that list?']){
+  const f=await fixture({scheduler:'queue'});
+  try{
+   const older=f.request();await f.call(older);await f.call(f.request());
+   await f.db.query("UPDATE ww_ai_chat_requests SET created_at=created_at-interval '1 minute' WHERE id=$1",[older.id]);
+   await f.call(f.request({message:'Where did we leave off?'}));
+   const before={...f.calls},r=await pendingBackground(f,message);assert.equal(r.response.status,202,JSON.stringify(r.body));assert.deepEqual(f.calls,before);
+   await f.callbacks[0]();const status=await f.call(r.b,'a','voice-status');assert.equal(status.body.status,'complete',JSON.stringify(status.body));
+   assert.equal(status.body.originalCopyStatus.status,'queued');assert.equal(status.body.shippingCopy,undefined);assert.equal(f.calls.gets,before.gets+1);
+   assert.equal(await f.count('ww_ai_shipping_copy_authorizations',r.b.id),0);assert.equal(f.calls.posts,before.posts);assert.equal(f.calls.genericModel,before.genericModel);
+   assert.equal(f.getReferenceCalls(),message.startsWith('Can')?1:0);
+  }finally{await f.close();}
+ }
+});
+
+
+test('background opt-in never defers copy-capable or general assistant branches',async()=>{
+ const f=await fixture({scheduler:'queue'});
+ try{
+  for(const message of [EN,'How can I help with receiving?']){
+   const b=voiceBody(f,{statusContinuation:'after_response_v1'});await f.call(b,'a','voice-reserve');await uploadVoice(f,b);f.setAsr(message);
+   const r=await f.call(b,'a','voice-assist');assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.status,'complete');
+   assert.equal(f.callbacks.length,0);assert.equal((await f.db.query<{n:number}>("SELECT count(*)::int AS n FROM ww_ai_audit WHERE entity_id=$1 AND action='recorded_status_worker_prepared'",[b.id])).rows[0].n,0);
+  }
+  assert.equal(f.calls.posts,1);assert.equal(f.calls.genericModel,1);
  }finally{await f.close();}
 });

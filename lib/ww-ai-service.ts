@@ -1,6 +1,7 @@
 import {genericLabelRequest,labelQuestion} from './ww-ai-label-help';
 import { randomBytes, timingSafeEqual, createHmac } from 'node:crypto';
 import { after } from 'next/server';
+import {isDeepStrictEqual} from 'node:util';
 import { liveHandlers } from './ww-ai-live-service';
 import { liveEvidenceArchive, liveArchiveModelContext } from './ww-ai-live-evidence';
 import { Pool, type PoolClient } from 'pg';
@@ -17,6 +18,7 @@ import {originalCopyStatusQuestion,readOriginalCopyStatus,type OriginalCopyStatu
 import {workResumeQuestion,readSavedCopyWork,type SavedWorkResume,type ResumeCandidate} from './ww-ai-work-resume';
 import {resumeStatusSelection,readSelectedSavedCopyStatus,readNaturalSavedCopyStatus} from './ww-ai-resume-status';
 import {readStatusFollowups} from './ww-ai-followup-resume';
+import {recordedStatusKind,recordedStatusAnswerMode,enqueueRecordedStatus} from './ww-ai-recorded-status-worker';
 import {naturalResumeStatusQuestion,proposeOlderSavedCopy} from './ww-ai-resume-interpretation';
 import {readMediaCapacity} from './ww-ai-media-capacity';
 import {readDatabaseSize} from './ww-ai-database-size';
@@ -24,10 +26,14 @@ import {voiceRequests,type VoiceRequestBinding} from './ww-ai-voice-request';
 import { aiConfigured, analyzeEvidence, transcribe, assistEmployee } from './ww-ai-model';
 import { isInventorySession, countCandidate, proposedStatus, observedTime } from './ww-ai-counts';
 
-const globalPool = globalThis as unknown as { wwAiPool?: Pool };
+const globalPool = globalThis as unknown as { wwAiPool?: Pool; wwAiStatusScheduler?: (callback:()=>Promise<void>)=>void };
 export function installAiTestPool(value:Pool) {
   if(process.env.NODE_ENV!=='test')throw new Error('Test adapter is disabled');
   globalPool.wwAiPool=value;
+}
+export function installAiStatusTestScheduler(value:((callback:()=>Promise<void>)=>void)|undefined){
+  if(process.env.NODE_ENV!=='test')throw new Error('Test adapter is disabled');
+  globalPool.wwAiStatusScheduler=value;
 }
 function pool() {
   return globalPool.wwAiPool ||= new Pool({ connectionString:process.env.DATABASE_URL, max:3,
@@ -793,6 +799,20 @@ async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:stri
   async function voiceStatus(){
     const before=await requests.read(identity);
     const language=b.language==='es'?'es':'en';
+    // An admitted status question has no copy action. Recovery reads its same
+    // saved question only, even while ASR is already complete.
+    const worker=(await pool().query("SELECT details FROM ww_ai_audit WHERE action='recorded_status_worker_prepared' AND actor_id=$1 AND entity_id=$2 ORDER BY id ASC LIMIT 1",[a.id,b.id])).rows[0]?.details;
+    if(worker){
+      ensure(worker.sessionHash===identity.sessionHash&&worker.entityType===before.binding.entityType&&worker.entityId===before.binding.entityId&&worker.evidenceId===before.binding.evidenceId&&worker.sourceHash===before.sourceHash&&worker.transcriptHash===before.transcriptHash,
+        'voice_status_source','This status belongs to its original recording.',409);
+      const chat=(await pool().query("SELECT reply,state FROM ww_ai_chat_requests WHERE id=$1 AND actor_id=$2 AND entity_type=$3 AND entity_id=$4 AND is_test=false",[b.id,a.id,before.binding.entityType,before.binding.entityId])).rows[0];
+      const saved=chat?.state==='complete'?(await pool().query("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND actor_id=$1 AND entity_id=$2 ORDER BY created_at DESC,id DESC LIMIT 1",[a.id,b.id])).rows[0]?.details:null;
+      const complete=chat?.state==='complete'&&saved?.answerMode===recordedStatusAnswerMode[worker.kind as keyof typeof recordedStatusAnswerMode]&&saved?.originalCopyStatus;
+      const expired=Date.now()>=Math.min(Number(worker.deadline),Date.parse(String(worker.expiresAt)));
+      return json({id:b.id,evidenceId:before.binding.evidenceId,transcript:before.message,status:complete?'complete':chat?.state==='failed'||expired?'failed':'pending',
+        transcriptionStatus:before.state,questionPhase:complete?'completed':chat?.state==='failed'?'failed':expired?'expired_unconfirmed':'admitted',recordedQuestionState:chat?.state??'unknown',workerLivenessVerified:false,
+        ...(complete?{reply:chat.reply,originalCopyStatus:saved.originalCopyStatus,inventoryPosted:false,shippingPreflights:[]}:{} )});
+    }
     const actions=copyActions({database:{query:(sql,args)=>pool().query(sql,args)},transaction:run=>transaction(c=>run({query:(sql,args)=>c.query(sql,args)})),secret:()=>process.env.SESSION_SECRET});
     const recovered=await actions.recover(identity.requestId,a.id,identity.sessionHash,language,Math.min(Date.now()+25000,statusDeadline??Infinity));
     if(recovered)return json({id:b.id,evidenceId:before.binding.evidenceId,...(before.message?{transcript:before.message}:{}),status:'complete',...recovered});
@@ -811,16 +831,94 @@ async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:stri
   const deadline=Math.min(Date.now()+48000,Date.parse(before.binding.expiresAt));
   const original=await requests.finish(identity,deadline);
   const saved=original.binding;
+  const statusKind=b.statusContinuation==='after_response_v1'&&!saved.isTest&&!/^ww-ai-verification-/i.test(a.id)?recordedStatusKind(original.message||''):null;
+  const source={evidenceId:saved.evidenceId,sourceHash:original.sourceHash!,transcriptHash:original.transcriptHash!,targetOrderId:saved.targetOrderId??null};
+  const workerScope={mode:'voice_copy_capable',shippingRoute:saved.route,sessionHash:identity.sessionHash,voiceSource:source,dispatchAuthority:false};
+  const workerDetails={version:1,kind:statusKind,sessionHash:identity.sessionHash,entityType:saved.entityType,entityId:saved.entityId,
+    ...source,deadline,expiresAt:saved.expiresAt,language:b.language==='es'?'es':'en'};
+  const hasTime=()=>deadline-Date.now()>1500&&Date.now()<Date.parse(saved.expiresAt);
   const claimed=await transaction(async c=>{
     await c.query('SELECT pg_advisory_xact_lock(20261214)');
     await c.query('SELECT pg_advisory_xact_lock(hashtext($1))',['voice-assist:'+saved.requestId]);
     const prior=await c.query("SELECT id FROM ww_ai_audit WHERE action='voice_request_assist_started' AND actor_id=$1 AND entity_id=$2 LIMIT 1",[a.id,saved.requestId]);
     if(prior.rows.length)return false;
     ensure(Date.now()<Date.parse(saved.expiresAt)&&deadline-Date.now()>1500,'voice_request_expired','The spoken request expired. Its original recording is retained.',409);
+    if(statusKind){
+      const inserted=await c.query('INSERT INTO ww_ai_chat_requests(id,actor_id,entity_type,entity_id,message,is_test) VALUES($1,$2,$3,$4,$5,false) ON CONFLICT(id) DO NOTHING RETURNING id',[saved.requestId,a.id,saved.entityType,saved.entityId,original.message]);
+      ensure(inserted.rows.length===1,'voice_status_conflict','This question identity is already in use.',409);
+      await audit(c,a,'assist_caller_bound',saved.requestId,workerScope);
+      await audit(c,a,'recorded_status_worker_prepared',saved.requestId,workerDetails);
+    }
+    ensure(hasTime(),'voice_request_expired','The spoken request expired. Its original recording is retained.',409);
     await audit(c,a,'voice_request_assist_started',saved.requestId,{evidenceId:saved.evidenceId,sourceHash:original.sourceHash,transcriptHash:original.transcriptHash,expiresAt:saved.expiresAt});
     return true;
   });
   if(!claimed)return await voiceStatus();
+  if(statusKind){
+    // Each persisted phase belongs to this same native request. No child job,
+    // copy grant, retry, synchronous fallback or replacement ASR is created.
+    async function owned(c:PoolClient){
+      const chat=(await c.query('SELECT * FROM ww_ai_chat_requests WHERE id=$1 FOR UPDATE',[saved.requestId])).rows[0];
+      const phases=(await c.query("SELECT action,details FROM ww_ai_audit WHERE actor_id=$1 AND entity_id=$2 AND action IN ('assist_caller_bound','recorded_status_worker_prepared','recorded_status_worker_scheduled','recorded_status_worker_started','recorded_status_worker_failed') ORDER BY id ASC",[a.id,saved.requestId])).rows;
+      const detail=(name:string)=>phases.filter(p=>p.action===name);
+      const grants=await c.query('SELECT request_id FROM ww_ai_shipping_copy_authorizations WHERE request_id=$1',[saved.requestId]);
+      ensure(chat&&chat.actor_id===a.id&&chat.entity_type===saved.entityType&&chat.entity_id===saved.entityId&&chat.is_test===false&&chat.message===original.message&&
+        detail('assist_caller_bound').length===1&&isDeepStrictEqual(detail('assist_caller_bound')[0].details,workerScope)&&
+        detail('recorded_status_worker_prepared').length===1&&isDeepStrictEqual(detail('recorded_status_worker_prepared')[0].details,workerDetails)&&!grants.rows.length,
+        'voice_status_source','The retained status question changed.',409);
+      return {chat,detail};
+    }
+    const phase=async(name:string)=>transaction(async c=>{
+      await c.query('SELECT pg_advisory_xact_lock(hashtext($1))',['voice-status-worker:'+saved.requestId]);
+      const record=await owned(c);
+      if(record.chat.state!=='pending'||record.detail('recorded_status_worker_failed').length)return false;
+      if(name==='recorded_status_worker_scheduled'){
+        if(record.detail(name).length||record.detail('recorded_status_worker_started').length)return false;
+      }else if(record.detail('recorded_status_worker_scheduled').length!==1||record.detail('recorded_status_worker_started').length)return false;
+      ensure(hasTime(),'voice_request_expired','This status question expired.',409);
+      await audit(c,a,name,saved.requestId,{version:1,deadline,kind:statusKind});
+      ensure(hasTime(),'voice_request_expired','This status question expired.',409);
+      return true;
+    });
+    let currentActor=a;
+    const authorize=async()=>{
+      currentActor=await actor(req);
+      if(!hasTime()||currentActor.id!==a.id||aiSessionHash(req)!==identity.sessionHash)return false;
+      const retained=await recordedVoice(currentActor).read(identity);
+      if(!hasTime()||retained.state!=='complete'||retained.message!==original.message||!isDeepStrictEqual(retained.binding,saved)||retained.sourceHash!==original.sourceHash||retained.transcriptHash!==original.transcriptHash)return false;
+      const valid=await transaction(async c=>{const r=await owned(c);return r.chat.state==='pending'&&r.detail('recorded_status_worker_started').length===1&&!r.detail('recorded_status_worker_failed').length;});
+      return hasTime()&&valid;
+    };
+    const input={id:saved.requestId,entityType:saved.entityType,entityId:saved.entityId,isTest:false,language:workerDetails.language};
+    const admitted=await enqueueRecordedStatus(statusKind,deadline,{
+      schedule:process.env.NODE_ENV==='test'&&globalPool.wwAiStatusScheduler?globalPool.wwAiStatusScheduler:after,
+      scheduled:async()=>{ensure(await phase('recorded_status_worker_scheduled'),'voice_status_admission','Status scheduling was not confirmed.',409);},
+      claim:()=>phase('recorded_status_worker_started'),authorize,
+      work:async(kind,limit)=>{
+        if(kind==='selected')return actorSelectedSavedCopyStatus(currentActor,input,req,resumeStatusSelection(original.message!)!,limit,saved.createdAt);
+        if(kind==='natural')return actorNaturalSavedCopyStatus(currentActor,input,req,original.message!,limit,saved.createdAt);
+        return readOriginalCopyStatus({actorId:a.id,sessionHash:identity.sessionHash,entityType:saved.entityType,entityId:saved.entityId,currentRequestId:saved.requestId,
+          askedAt:saved.createdAt,isTest:false,language:workerDetails.language==='es'?'es':'en',deadline:limit},{query:(sql,args)=>pool().query(sql,args),
+          typed:(body,readLimit)=>typedCopyStatus(currentActor,body,req,readLimit),voice:(body,readLimit)=>voiceRequest(currentActor,body,req,'voice-status',readLimit)});
+      },
+      complete:answer=>transaction(async c=>{
+        await c.query('SELECT pg_advisory_xact_lock(hashtext($1))',['voice-status-worker:'+saved.requestId]);
+        const r=await owned(c);
+        ensure(r.chat.state==='pending'&&r.detail('recorded_status_worker_started').length===1&&!r.detail('recorded_status_worker_failed').length&&hasTime(),'voice_status_completion','Status completion could not be confirmed.',409);
+        await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[saved.requestId,answer.reply]);
+        await audit(c,currentActor,'employee_assisted',saved.requestId,{entityType:saved.entityType,entityId:saved.entityId,inventoryPosted:false,shippingPreflights:[],originalCopyStatus:answer.originalCopyStatus,answerMode:recordedStatusAnswerMode[statusKind]});
+        ensure(hasTime(),'voice_request_expired','This status question expired.',409);
+      }),
+      fail:reason=>transaction(async c=>{
+        await c.query('SELECT pg_advisory_xact_lock(hashtext($1))',['voice-status-worker:'+saved.requestId]);
+        const r=await owned(c);
+        if(r.chat.state!=='pending'||r.detail('recorded_status_worker_failed').length)return;
+        await c.query("UPDATE ww_ai_chat_requests SET state='failed',updated_at=now() WHERE id=$1",[saved.requestId]);
+        await audit(c,a,'recorded_status_worker_failed',saved.requestId,{version:1,reason,deadline,kind:statusKind});
+      })
+    });
+    return json({id:saved.requestId,evidenceId:saved.evidenceId,transcript:original.message,transcriptionStatus:'complete',status:admitted?'pending':'failed',questionPhase:admitted?'admitted':'failed',workerLivenessVerified:false},admitted?202:200);
+  }
   const response=await assist(a,{id:saved.requestId,entityType:saved.entityType,entityId:saved.entityId,message:original.message,isTest:saved.isTest,shippingRoute:saved.route,language:b.language},{
     allowShippingCopy:true,sessionHash:identity.sessionHash,voiceSource:{evidenceId:saved.evidenceId,sourceHash:original.sourceHash!,transcriptHash:original.transcriptHash!,targetOrderId:saved.targetOrderId??null},dispatchAuthority:saved.dispatchAuthority,deadline,
     readSavedWork:limit=>actorSavedCopyWork(a,{id:saved.requestId,entityType:saved.entityType,entityId:saved.entityId,isTest:saved.isTest,language:b.language},req,limit,saved.createdAt),
