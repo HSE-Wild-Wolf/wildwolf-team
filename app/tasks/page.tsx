@@ -2,7 +2,7 @@ import Link from "next/link";
 import AppShell from "@/components/app-shell";
 import ReactionBar from "@/components/reaction-bar";
 import { db } from "@/lib/db";
-import { getCurrentUser, MANAGER_ROLES } from "@/lib/auth";
+import { getCurrentUser, requireUser, MANAGER_ROLES } from "@/lib/auth";
 import { getReactionSummaries } from "@/lib/reactions";
 import { formatDateTime } from "@/lib/format";
 import { completeTaskAction, reopenTaskAction } from "@/lib/actions/tasks";
@@ -10,16 +10,25 @@ import { completeTaskAction, reopenTaskAction } from "@/lib/actions/tasks";
 export default async function TasksPage({
   searchParams,
 }: {
-  searchParams: Promise<{ status?: string }>;
+  searchParams: Promise<{ status?: string | string[]; scope?: string | string[] }>;
 }) {
-  const user = await getCurrentUser();
+  const { status, scope } = await searchParams;
+  const view = scope === "mine" || scope === "assigned" ? scope : "all";
+  const user = view === "all" ? await getCurrentUser() : await requireUser();
   const es = user?.preferredLang === "ES";
   const canManage = !!user && MANAGER_ROLES.includes(user.role);
-  const { status } = await searchParams;
   const filter = status === "done" ? "DONE" : "OPEN";
 
   const tasks = await db.task.findMany({
-    where: { status: filter },
+    where: {
+      status: filter,
+      ...(view === "mine" && user ? { OR: [
+        { assignedToId: user.id },
+        { assignedToId: null, departmentId: null },
+        ...(user.departmentId ? [{ departmentId: user.departmentId }] : []),
+      ] } : {}),
+      ...(view === "assigned" && user ? { assignedById: user.id } : {}),
+    },
     orderBy: { createdAt: "desc" },
     include: {
       assignedTo: { select: { id: true, name: true } },
@@ -48,9 +57,24 @@ export default async function TasksPage({
         )}
       </div>
 
+      <nav aria-label={es ? "Filtrar tareas" : "Task filters"} className="flex gap-2 mb-3 flex-wrap">
+        {([
+          ["all", es ? "Todas las tareas" : "All tasks"],
+          ["mine", es ? "Mis tareas" : "My tasks"],
+          ["assigned", es ? "Asignadas por mí" : "Assigned by me"],
+        ] as const).map(([value, label]) => (
+          <Link key={value} href={"/tasks?status=" + (filter === "DONE" ? "done" : "open") + "&scope=" + value}
+            aria-current={view === value ? "page" : undefined}
+            className={"text-sm px-3 py-1.5 rounded-md border " + (view === value ? "border-orange-500 text-orange-500" : "border-neutral-800 text-neutral-400 hover:text-black")}>
+            {label}
+          </Link>
+        ))}
+      </nav>
+      {view === "mine" && <p className="text-sm text-neutral-400 mb-3">{es ? "Asignadas a ti, a tu departamento o a todos." : "Assigned to you, your department or everyone."}</p>}
+      {view === "assigned" && <p className="text-sm text-neutral-400 mb-3">{es ? "Tareas que tú asignaste." : "Tasks you assigned."}</p>}
       <div className="flex gap-2 mb-5">
         <Link
-          href="/tasks?status=open"
+          href={"/tasks?status=open&scope=" + view}
           className={`text-sm px-3 py-1.5 rounded-md border ${
             filter === "OPEN"
               ? "bg-neutral-800 border-neutral-600 text-black"
@@ -60,7 +84,7 @@ export default async function TasksPage({
           {es ? "Abiertas" : "Open"}
         </Link>
         <Link
-          href="/tasks?status=done"
+          href={"/tasks?status=done&scope=" + view}
           className={`text-sm px-3 py-1.5 rounded-md border ${
             filter === "DONE"
               ? "bg-neutral-800 border-neutral-600 text-black"
@@ -74,8 +98,8 @@ export default async function TasksPage({
       {tasks.length === 0 ? (
         <p className="text-neutral-400">
           {filter === "OPEN"
-            ? (es ? "No hay tareas abiertas. 🎉" : "No open tasks. 🎉")
-            : (es ? "Ninguna tarea se ha marcado como completada." : "Nothing marked done yet.")}
+            ? (view === "all" ? (es ? "No hay tareas abiertas. 🎉" : "No open tasks. 🎉") : (es ? "No hay tareas abiertas en esta vista." : "No open tasks in this view."))
+            : (view === "all" ? (es ? "Ninguna tarea se ha marcado como completada." : "Nothing marked done yet.") : (es ? "No hay tareas completadas en esta vista." : "No completed tasks in this view."))}
         </p>
       ) : (
         <ul className="space-y-3">
