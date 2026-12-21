@@ -12,6 +12,7 @@ import {shippingCopyAuthorizations} from './ww-ai-shipping-copy-service';
 import {copyActions,copyRoute,copyReply,readCopyPrinters} from './ww-ai-copy-action';
 import {copyIntentCandidate,classifyCurrentCopyRequest,hasExplicitSpokenCopyDestination} from './ww-ai-copy-intent';
 import {attendanceReadiness} from './ww-ai-attendance-readiness';
+import {personalWeeklyHoursIntent,readPersonalWeeklyHours,personalHoursReply} from './ww-ai-personal-hours';
 import {readMediaCapacity} from './ww-ai-media-capacity';
 import {readDatabaseSize} from './ww-ai-database-size';
 import {voiceRequests,type VoiceRequestBinding} from './ww-ai-voice-request';
@@ -491,6 +492,15 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
       await transaction(async c=>{
         await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,reply]);
         await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,shippingPreflights:[],answerMode:'label_clarification'});
+      });
+      return json({reply,inventoryPosted:false,shippingPreflights:[]});
+    }
+    if(personalWeeklyHoursIntent(message)){
+      const hours=await readPersonalWeeklyHours({actorId:a.id,sessionHash:caller.sessionHash});
+      const reply=personalHoursReply(hours,language);
+      await transaction(async c=>{
+        await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,reply]);
+        await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,shippingPreflights:[],answerMode:'personal_weekly_hours',hoursStatus:hours.status,...(hours.status==='unavailable'?{hoursReason:hours.reason}:{})});
       });
       return json({reply,inventoryPosted:false,shippingPreflights:[]});
     }
