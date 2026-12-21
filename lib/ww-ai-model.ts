@@ -1,4 +1,4 @@
-import {readReceivingKnowledge,receivingKnowledgeGuidance,receivingKnowledgeFooter,RECEIVING_DIRECTIONS_URL} from './ww-ai-receiving-knowledge';
+import {readReceivingKnowledge,selectReceivingKnowledgeQuestion,receivingKnowledgeGuidance,receivingKnowledgeFooter,RECEIVING_DIRECTIONS_URL} from './ww-ai-receiving-knowledge';
 import { z } from 'zod';
 import { customerOrderGuidance } from './ww-ai-order-context';
 import {groundedShippingArgs,shippingPreflightTool,shippingPreflightGuidance,type ShippingPreflightArgs} from './ww-ai-shipping-context';
@@ -79,12 +79,19 @@ export async function analyzeEvidence(context:unknown,original:string,images:str
 }
 export async function assistEmployee(context:unknown,message:string,history:Array<{message:string;reply:string}>,language:string,deadline:number,tools?:{shippingPreflight:(args:ShippingPreflightArgs)=>Promise<unknown>;referenceText?:string}) {
   const procedureLanguage=language==='es'?'es':'en';
-  const receiving=await readReceivingKnowledge(message,procedureLanguage,deadline);
+  const selection=selectReceivingKnowledgeQuestion(message,history);
+  if(selection?.kind==='clarify')return {
+    reply:procedureLanguage==='es'
+      ? '¿Te refieres al proceso de recepción de una entrega entrante o a otro proceso?'
+      : 'Are you asking about incoming receiving, or another process?',
+    usage:{receivingContinuation:{status:'clarification',modelCalls:0,sourceQueries:0}}
+  };
+  const receiving=selection?await readReceivingKnowledge(selection.message,procedureLanguage,deadline):null;
   if(receiving?.status==='unavailable')return {
     reply:procedureLanguage==='es'
       ? 'No pude recuperar las instrucciones publicadas de conteo/peso de recepción. [Abre la guía de recepción]('+RECEIVING_DIRECTIONS_URL+') o consulta a un gerente. No hay una recepción ni una liberación de producto verificadas por esta consulta.'
       : 'I could not retrieve the published receiving counting/weight instructions. [Open the receiving guide]('+RECEIVING_DIRECTIONS_URL+') or ask a manager. This lookup verifies no receipt or product release.',
-    usage:{publishedReceivingKnowledge:{status:'unavailable',modelCalls:0}}
+    usage:{publishedReceivingKnowledge:{status:'unavailable',modelCalls:0,sourceSelection:selection?.selection}}
   };
 
   const input=[{role:'user',content:[{type:'input_text',text:JSON.stringify({verifiedOperationalContext:context,...(receiving?{publishedReceivingKnowledge:receiving}:{})})}]},
@@ -99,7 +106,7 @@ export async function assistEmployee(context:unknown,message:string,history:Arra
   if(receiving){
     ensure(!calls.length,'ai_tool_limit','The receiving instructions need another try. No operation was performed.',503);
     return {reply:output(result)+receivingKnowledgeFooter(receiving,procedureLanguage),usage:{model:result.usage||{},
-      publishedReceivingKnowledge:{documentId:receiving.documentId,sourceVersion:receiving.sourceVersion,
+      publishedReceivingKnowledge:{documentId:receiving.documentId,sourceSelection:selection?.selection,sourceVersion:receiving.sourceVersion,
         sourceCheckedAt:receiving.sourceCheckedAt,coverage:receiving.coverage,steps:receiving.sections.map(s=>s.step)}}};
   }
   if(!calls.length)return {reply:output(result),usage:result.usage};
