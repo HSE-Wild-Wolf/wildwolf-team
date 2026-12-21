@@ -31,13 +31,16 @@ async function withFetch(body:BodyInit|null,run:(calls:()=>number)=>Promise<void
 test('bounded receiving process questions match without treating live quantities or unrelated work as SOP requests',()=>{
   for(const message of [QUESTION,'Do I include boxes when weighing receiving shipments?',
     'What weight should I record for receiving?','¿Cómo debo registrar el peso neto al recibir?',
+    'How should I record net weight for an incoming shipment?','¿Cómo debo registrar el peso de una entrega entrante?',
     '¿Qué unidad debo usar en recepción para contar piezas?','Should we release product after the receiving report?']){
     assert.equal(receivingProcedureQuestion(message),true,message);
   }
   for(const message of ['How many kilograms did we receive today?','What weight arrived in receiving today?',
     '¿Cuántos kilos recibimos hoy?','¿Qué peso se registró ayer en recepción?','¿Cómo fue el peso total de la recepción?',
     'How many orders today for TikTok SKU 001234?','How do I assign a task?','How many hours have I worked this week?',
-    'How do I print a receipt report for net weight?','How do I create a task to count receiving lots?']){
+    'How do I print a receipt report for net weight?','How do I create a task to count receiving lots?',
+    'What weight should I record for a shipping receipt?','¿Qué peso debo registrar para un recibo de despacho?',
+    'What weight should I record for a shipment?','¿Qué peso debo registrar para un recibo de envío?']){
     assert.equal(receivingProcedureQuestion(message),false,message);
   }
 });

@@ -13,8 +13,8 @@ export type ReceivingKnowledge=
 export function receivingProcedureQuestion(message:string):boolean{
   if(typeof message!=='string'||message.length>12000)return false;
   const value=message.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
-  if(/\b(print|printer|postage|tracking|tiktok|sku|task|tasks|hours|jibble|imprimir|impresora|franqueo|etiqueta|tarea|tareas|horas)\b/.test(value))return false;
-  return /\b(receiv(?:e|ing|ed)|receipt|shipment|recepcion|recibir|recibo|entrega)\b/.test(value)&&
+  if(/\b(shipping|outbound|dispatch|salida|despacho|despachar|print|printer|postage|tracking|tiktok|sku|task|tasks|hours|jibble|imprimir|impresora|franqueo|etiqueta|tarea|tareas|horas)\b/.test(value))return false;
+  return /\b(receiv(?:e|ing|ed)|incoming (?:shipment|delivery)|recepcion|recib(?:ir|iendo|id[oa]s?)|entrega entrante)\b/.test(value)&&
     /\b(weight|weigh(?:ing|ed|s)?|net|gross|tare|kilograms?|kg|lots?|count|pieces|report|peso|pesar|netos?|brutos?|tara|kilos?|lotes?|contar|piezas|informe)\b/.test(value)&&
     /\b(how (?:do|should|can|to)|what (?:unit|weight) (?:should|do|can)|what (?:should|do) (?:i|we)|should (?:i|we)|do (?:i|we) (?:include|exclude|count|record)|can (?:i|we)|como (?:debo|debemos|puedo|podemos|registro|registrar|cuento|contar|peso|pesar|separar|medir|se (?:registra|pesa|mide))|que (?:unidad|peso) (?:debo|debemos|uso|usamos)|que (?:debo|debemos)|debo|debemos|puedo|podemos)\b/.test(value);
 }
