@@ -215,6 +215,37 @@ test('recorded status follow-up excludes a copy begun during ASR processing or a
   }finally{await f.close();}
  }
 });
+
+test('work resume recorded question retains new ASR and recorded voice source without provider polling or replay',async()=>{
+ const f=await fixture();
+ try{
+  const original=voiceBody(f);await f.call(original,'a','voice-reserve');await uploadVoice(f,original);f.setAsr(EN);await f.call(original,'a','voice-assist');
+  const before={...f.calls},asr=f.getAsrCalls(),raw='  ¿Dónde nos quedamos? \n';
+  const r=await recordedStatusQuestion(f,raw,'es');
+  assert.equal(r.body.transcript,raw);assert.equal(r.body.workResume.status,'available');assert.equal(r.body.shippingCopy,undefined);
+  assert.equal(r.body.workResume.entries[0].requestId,original.id);assert.equal(r.body.workResume.entries[0].sourceKind,'recorded_voice');
+  assert.equal(r.body.workResume.entries[0].receiptStatus,'queued');assert.match(r.body.reply,/Recibo guardado/);
+  assert.deepEqual(f.calls,before);assert.equal(f.getAsrCalls(),asr+1);
+  assert.equal((await f.db.query<Record<string,unknown>>('SELECT transcript FROM ww_ai_evidence WHERE id=$1',[r.b.evidenceId])).rows[0].transcript,raw);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',r.b.id),0);
+  const status=await f.call(r.b,'a','voice-status');assert.deepEqual(status.body.workResume,r.body.workResume);
+  assert.equal(status.body.transcript,raw);assert.deepEqual(f.calls,before);assert.equal(f.getAsrCalls(),asr+1);
+ }finally{await f.close();}
+});
+
+test('work resume recorded question excludes requests begun during its pending ASR and equal ordering',async()=>{
+ for(const ordering of ['later','equal']){
+  const f=await fixture();
+  try{
+   const b=voiceBody(f,{shippingOrderId:null});await f.call(b,'a','voice-reserve');
+   const original=f.request();await f.call(original);
+   if(ordering==='equal')await f.db.query("UPDATE ww_ai_chat_requests SET created_at=(SELECT created_at FROM ww_ai_audit WHERE action='voice_request_reserved' AND entity_id=$1 ORDER BY id ASC LIMIT 1) WHERE id=$2",[b.id,original.id]);
+   const before={...f.calls};await uploadVoice(f,b);f.setAsr('Where did we leave off?');const r=await f.call(b,'a','voice-assist');
+   assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.workResume.status,'empty',ordering);
+   assert.equal(r.body.workResume.entries.length,0);assert.deepEqual(f.calls,before);
+  }finally{await f.close();}
+ }
+});
 test('voice test transport retains final server ASR, ignores supplied text, and status/archive paths never execute',async()=>{
  const f=await fixture();
  try{

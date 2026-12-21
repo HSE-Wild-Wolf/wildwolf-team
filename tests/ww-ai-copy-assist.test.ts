@@ -128,6 +128,55 @@ test('typed English label and Spanish slip copies use deterministic receipts wit
     const lastPost=f.events.lastIndexOf('BRIDGE_POST');assert.equal(f.events.slice(lastPost+1).some(v=>v==='SEMANTIC'||v==='GENERIC_MODEL'),false);
   }finally{await f.close();}
 });
+
+test('work resume typed reload request returns recorded source receipts without new model provider or original mutations',async()=>{
+ const f=await fixture();
+ try{
+  const original=f.request();await f.call(original);
+  const before={...f.calls},stored=(await f.db.query('SELECT * FROM ww_ai_chat_requests WHERE id=$1',[original.id])).rows[0];
+  const audit=(await f.db.query('SELECT * FROM ww_ai_audit WHERE entity_id=$1 ORDER BY id',[original.id])).rows;
+  const request=f.request({message:'Where did we leave off?'}),r=await f.call(request);
+  assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.workResume.status,'available');
+  assert.equal(r.body.workResume.entries.length,1);const entry=r.body.workResume.entries[0];
+  assert.equal(entry.requestId,original.id);assert.equal(entry.sourceKind,'typed');assert.equal(entry.excerpt,EN);
+  assert.equal(entry.receiptStatus,'queued');assert.ok(entry.requestCreatedAt);assert.ok(entry.receiptRecordedAt);
+  assert.equal(r.body.workResume.providerQueried,false);assert.equal(r.body.workResume.atomicAcrossRecords,false);
+  assert.equal(r.body.shippingCopy,undefined);assert.deepEqual(f.calls,before);assert.match(r.body.reply,/recorded results|Saved receipt/);
+  assert.deepEqual((await f.db.query('SELECT * FROM ww_ai_chat_requests WHERE id=$1',[original.id])).rows[0],stored);
+  assert.deepEqual((await f.db.query('SELECT * FROM ww_ai_audit WHERE entity_id=$1 ORDER BY id',[original.id])).rows,audit);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',request.id),0);
+  const replay=await f.call(request);assert.deepEqual(replay.body.workResume,r.body.workResume);assert.deepEqual(f.calls,before);
+ }finally{await f.close();}
+});
+
+test('work resume typed separates a saved pending processing state from an absent queue receipt',async()=>{
+ const f=await fixture();
+ try{
+  const original=f.request();await f.call(original);
+  await f.db.query("UPDATE ww_ai_chat_requests SET state='pending' WHERE id=$1",[original.id]);
+  await f.db.query("UPDATE ww_ai_audit SET details=jsonb_set(details,'{shippingCopy}','null'::jsonb) WHERE action='employee_assisted' AND entity_id=$1",[original.id]);
+  const before={...f.calls},r=await f.call(f.request({message:'Resume my work'}));
+  assert.equal(r.body.workResume.entries[0].processingState,'pending');assert.equal(r.body.workResume.entries[0].receiptStatus,'unverified');
+  assert.equal(r.body.workResume.entries[0].receiptRecordedAt,null);assert.doesNotMatch(r.body.reply,/Saved receipt: queued/);
+  assert.match(r.body.reply,/processing state: pending/);assert.deepEqual(f.calls,before);
+ }finally{await f.close();}
+});
+
+test('work resume typed withholds incompatible original sources and excludes other sessions and test contexts',async()=>{
+ const f=await fixture();
+ try{
+  const good=f.request(),incompatible=f.request({message:ES});await f.call(good);await f.call(incompatible);
+  await f.db.query("UPDATE ww_ai_audit SET details=jsonb_set(details,'{mode}','\"read_only\"'::jsonb) WHERE action='assist_caller_bound' AND entity_id=$1",[incompatible.id]);
+  const before={...f.calls},r=await f.call(f.request({message:'What were we working on?'}));
+  assert.equal(r.body.workResume.status,'partial');assert.equal(r.body.workResume.entries.length,1);
+  assert.equal(r.body.workResume.entries[0].requestId,good.id);assert.equal(JSON.stringify(r.body.workResume).includes('lista de empaque'),false);
+  const other=await f.call(f.request({message:'Where did we leave off?'}),'aOtherSession');
+  assert.equal(other.body.workResume.status,'empty');assert.equal(other.body.workResume.entries.length,0);
+  const test=await f.call(f.request({message:'Where did we leave off?',isTest:true}));
+  assert.equal(test.body.workResume.status,'unavailable');assert.equal(test.body.workResume.entries.length,0);
+  assert.deepEqual(f.calls,before);
+ }finally{await f.close();}
+});
 test('same request retries reconcile status only and altered route, actor or context cannot redirect it',async()=>{
   const f=await fixture();
   try{

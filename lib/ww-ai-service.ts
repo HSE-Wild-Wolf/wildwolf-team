@@ -14,6 +14,7 @@ import {copyIntentCandidate,classifyCurrentCopyRequest,hasExplicitSpokenCopyDest
 import {attendanceReadiness} from './ww-ai-attendance-readiness';
 import {personalWeeklyHoursIntent,readPersonalWeeklyHours,personalHoursReply} from './ww-ai-personal-hours';
 import {originalCopyStatusQuestion,readOriginalCopyStatus,type OriginalCopyStatusAnswer} from './ww-ai-copy-status-followup';
+import {workResumeQuestion,readSavedCopyWork,type SavedWorkResume} from './ww-ai-work-resume';
 import {readMediaCapacity} from './ww-ai-media-capacity';
 import {readDatabaseSize} from './ww-ai-database-size';
 import {voiceRequests,type VoiceRequestBinding} from './ww-ai-voice-request';
@@ -427,10 +428,30 @@ async function typedCopyStatus(a:Actor,b:Record<string,unknown>,req:Request,stat
   });
   return json({id:requestId,...recovered,inventoryPosted:false,shippingPreflights:[]});
 }
+async function actorSavedCopyWork(a:Actor,b:Record<string,unknown>,req:Request,deadline:number,voiceAskedAt?:string){
+  const type=text(b.entityType,20),id=text(b.entityId,100),sessionHash=aiSessionHash(req);
+  return readSavedCopyWork({actorId:a.id,sessionHash,entityType:type,entityId:id,currentRequestId:String(b.id),
+    isTest:b.isTest===true||/^ww-ai-verification-/i.test(a.id),language:b.language==='es'?'es':'en',deadline,voiceAskedAt},{
+    query:(sql,args)=>pool().query(sql,args),
+    authorize:async candidate=>{
+      if(candidate.kind==='typed'){
+        const source=await typedCopySource(a,{id:candidate.requestId,entityType:type,entityId:id,isTest:false},req);
+        return source.source.has_copy_authorization===true&&source.source.message===candidate.message&&
+          JSON.stringify(source.source.caller_scope)===JSON.stringify(candidate.scope);
+      }
+      const original=await recordedVoice(a).read({requestId:candidate.requestId,actorId:a.id,sessionHash});
+      const source=candidate.scope.voiceSource as Record<string,unknown>;
+      return original.binding.entityType===type&&original.binding.entityId===id&&!original.binding.isTest&&original.state==='complete'&&
+        original.message===candidate.message&&original.binding.evidenceId===source.evidenceId&&original.sourceHash===source.sourceHash&&
+        original.transcriptHash===source.transcriptHash&&(original.binding.targetOrderId??null)===(source.targetOrderId??null)&&
+        JSON.stringify(copyRoute(original.binding.route))===JSON.stringify(copyRoute(candidate.scope.shippingRoute));
+    }
+  });
+}
 const VOICE_COPY_EXECUTION_ENABLED=true;
 const voiceCopyDispatchEnabled=()=>VOICE_COPY_EXECUTION_ENABLED&&typedCopyDispatchEnabled()&&process.env.WW_AI_VOICE_COPY_DISABLED!=='1';
 type VoiceSource={evidenceId:string;sourceHash:string;transcriptHash:string;targetOrderId:string|null};
-type CopyCaller={allowShippingCopy:boolean;sessionHash:string;voiceSource?:VoiceSource;dispatchAuthority?:boolean;deadline?:number;readPriorCopyStatus?:(deadline:number)=>Promise<OriginalCopyStatusAnswer>};
+type CopyCaller={allowShippingCopy:boolean;sessionHash:string;voiceSource?:VoiceSource;dispatchAuthority?:boolean;deadline?:number;readPriorCopyStatus?:(deadline:number)=>Promise<OriginalCopyStatusAnswer>;readSavedWork?:(deadline:number)=>Promise<SavedWorkResume>};
 async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowShippingCopy:false,sessionHash:''}) {
   ensure(uuid(b.id),'request_id','Invalid question ID');
   const type=text(b.entityType,20),id=text(b.entityId,100),rawMessage=text(b.message,12000),message=caller.voiceSource?rawMessage:rawMessage.trim();
@@ -498,7 +519,15 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
     }
     if(claimed.reply){
       const saved=(await pool().query("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND entity_id=$1 AND actor_id=$2 AND details->>'entityType'=$3 AND details->>'entityId'=$4 ORDER BY created_at DESC LIMIT 1",[b.id,a.id,type,id])).rows[0]?.details;
-      return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(saved?.shippingPreflights)?saved.shippingPreflights:[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{}),...(saved?.originalCopyStatus?{originalCopyStatus:saved.originalCopyStatus}:{})});
+      return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(saved?.shippingPreflights)?saved.shippingPreflights:[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{}),...(saved?.originalCopyStatus?{originalCopyStatus:saved.originalCopyStatus}:{}),...(saved?.workResume?{workResume:saved.workResume}:{})});
+    }
+    if(caller.readSavedWork&&workResumeQuestion(message)){
+      const result=await caller.readSavedWork(deadline);
+      await transaction(async c=>{
+        await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,result.reply]);
+        await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,shippingPreflights:[],workResume:result.workResume,answerMode:'saved_copy_work_resume'});
+      });
+      return json({...result,inventoryPosted:false,shippingPreflights:[]});
     }
     if(voice&&caller.readPriorCopyStatus&&originalCopyStatusQuestion(message)){
       const result=await caller.readPriorCopyStatus(deadline);
@@ -711,7 +740,7 @@ async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:stri
     const chat=(await pool().query("SELECT reply,state FROM ww_ai_chat_requests WHERE id=$1 AND actor_id=$2 AND entity_type=$3 AND entity_id=$4",[b.id,a.id,before.binding.entityType,before.binding.entityId])).rows[0];
     const saved=chat?.state==='complete'?(await pool().query("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND actor_id=$1 AND entity_id=$2 ORDER BY created_at DESC LIMIT 1",[a.id,b.id])).rows[0]?.details:null;
     const state=chat?.state==='complete'?'complete':chat?.state==='failed'||before.state==='failed'||!chat&&Date.now()>=Date.parse(before.binding.expiresAt)?'failed':before.state==='cancelled'?'cancelled':'pending';
-    return json({id:b.id,evidenceId:before.binding.evidenceId,...(before.message?{transcript:before.message}:{}),status:state,...(chat?.state==='complete'?{reply:chat.reply,shippingPreflights:saved?.shippingPreflights||[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{}),...(saved?.originalCopyStatus?{originalCopyStatus:saved.originalCopyStatus}:{})}:{})});
+    return json({id:b.id,evidenceId:before.binding.evidenceId,...(before.message?{transcript:before.message}:{}),status:state,...(chat?.state==='complete'?{reply:chat.reply,shippingPreflights:saved?.shippingPreflights||[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{}),...(saved?.originalCopyStatus?{originalCopyStatus:saved.originalCopyStatus}:{}),...(saved?.workResume?{workResume:saved.workResume}:{})}:{})});
   }
   if(op==='voice-status')return await voiceStatus();
   if(op==='voice-copy-preview'){
@@ -735,6 +764,7 @@ async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:stri
   if(!claimed)return await voiceStatus();
   const response=await assist(a,{id:saved.requestId,entityType:saved.entityType,entityId:saved.entityId,message:original.message,isTest:saved.isTest,shippingRoute:saved.route,language:b.language},{
     allowShippingCopy:true,sessionHash:identity.sessionHash,voiceSource:{evidenceId:saved.evidenceId,sourceHash:original.sourceHash!,transcriptHash:original.transcriptHash!,targetOrderId:saved.targetOrderId??null},dispatchAuthority:saved.dispatchAuthority,deadline,
+    readSavedWork:limit=>actorSavedCopyWork(a,{id:saved.requestId,entityType:saved.entityType,entityId:saved.entityId,isTest:saved.isTest,language:b.language},req,limit,saved.createdAt),
     readPriorCopyStatus:readDeadline=>readOriginalCopyStatus({actorId:a.id,sessionHash:identity.sessionHash,entityType:saved.entityType,entityId:saved.entityId,
       currentRequestId:saved.requestId,askedAt:saved.createdAt,isTest:saved.isTest,language:b.language==='es'?'es':'en',deadline:readDeadline},{
       query:(sql,args)=>pool().query(sql,args),
@@ -911,7 +941,7 @@ export async function handleAi(req:Request) {
       if(op==='process')return await processEvidence(a,b);
       if(op==='assist'){
         const token=(req.headers.get('cookie')||'').match(/(?:^|;\s*)ww_ai_session=([a-f0-9]{64})(?:;|$)/)?.[1]||'';
-        return await assist(a,b,{allowShippingCopy:true,sessionHash:digest(token)});
+        return await assist(a,b,{allowShippingCopy:true,sessionHash:digest(token),readSavedWork:limit=>actorSavedCopyWork(a,b,req,limit)});
       }
     }
     throw new ApiError(404,'operation','This feature is not available yet / Esta función aún no está disponible.');
