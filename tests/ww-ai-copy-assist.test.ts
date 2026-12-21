@@ -315,3 +315,37 @@ test('typed status cannot use a voice or historical read-only caller record',asy
   assert.deepEqual(f.calls,before);
  }finally{await f.close();}
 });
+
+
+const referenceBody=(request:ReturnType<Awaited<ReturnType<typeof fixture>>['request']>,changes:Record<string,unknown>={})=>({...statusBody(request),message:request.message,shippingRoute:request.shippingRoute,...changes});
+test('typed reference verification is metadata-only and preserves exact original text, destination and all business state',async()=>{
+ const f=await fixture({lostAck:true});try{
+  const request=f.request({message:'  '+EN+'  '});await f.call(request);
+  const before={...f.calls},source=(await f.db.query('SELECT * FROM ww_ai_chat_requests WHERE id=$1',[request.id])).rows[0],audits=await f.count('ww_ai_audit',request.id);
+  const response=await f.call(referenceBody(request),'a','shipping-copy-status-reference');assert.equal(response.response.status,200,JSON.stringify(response.body));
+  assert.deepEqual(response.body,{id:request.id,referenceVerified:true,statusControl:true});assert.deepEqual(f.calls,before);assert.equal(await f.count('ww_ai_audit',request.id),audits);
+  assert.deepEqual((await f.db.query('SELECT * FROM ww_ai_chat_requests WHERE id=$1',[request.id])).rows[0],source);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',request.id),1);
+ }finally{await f.close();}
+});
+test('typed reference verification rejects altered saved text/route and other sessions, owners, contexts and tests without provider access',async()=>{
+ const f=await fixture();try{
+  const request=f.request();await f.call(request);const before={...f.calls};
+  for(const [body,user,status] of [
+   [referenceBody(request,{message:EN+' changed'}),'a',409],[referenceBody(request,{shippingRoute:{...route,printerId:999}}),'a',409],
+   [referenceBody(request),'aOtherSession',409],[referenceBody(request),'b',409],[referenceBody(request,{entityId:'other'}),'a',409],
+   [referenceBody(request,{isTest:true}),'a',403],[referenceBody(request,{id:randomUUID()}),'a',409]
+  ] as const)assert.equal((await f.call(body,user,'shipping-copy-status-reference')).response.status,status);
+  assert.deepEqual(f.calls,before);
+ }finally{await f.close();}
+});
+test('typed reference verification never turns a completed non-copy into an unresolved print, but retains a failed granted original',async()=>{
+ for(const failed of [false,true]){
+  const f=await fixture({failFinalReply:failed});try{
+   const request=f.request(failed?{}:{shippingRoute:null});const first=await f.call(request);
+   assert.equal(first.response.status,failed?503:200);
+   const before={...f.calls},response=await f.call(referenceBody(request),'a','shipping-copy-status-reference');
+   assert.equal(response.response.status,200);assert.deepEqual(response.body,{id:request.id,referenceVerified:true,statusControl:failed});assert.deepEqual(f.calls,before);
+  }finally{await f.close();}
+ }
+});
