@@ -13,6 +13,7 @@ import {copyActions,copyRoute,copyReply,readCopyPrinters} from './ww-ai-copy-act
 import {copyIntentCandidate,classifyCurrentCopyRequest,hasExplicitSpokenCopyDestination} from './ww-ai-copy-intent';
 import {attendanceReadiness} from './ww-ai-attendance-readiness';
 import {personalWeeklyHoursIntent,readPersonalWeeklyHours,personalHoursReply} from './ww-ai-personal-hours';
+import {originalCopyStatusQuestion,readOriginalCopyStatus,type OriginalCopyStatusAnswer} from './ww-ai-copy-status-followup';
 import {readMediaCapacity} from './ww-ai-media-capacity';
 import {readDatabaseSize} from './ww-ai-database-size';
 import {voiceRequests,type VoiceRequestBinding} from './ww-ai-voice-request';
@@ -413,10 +414,10 @@ async function verifyTypedCopyReference(a:Actor,b:Record<string,unknown>,req:Req
     'caller_conflict','This saved reference does not match its original text and print destination.',409);
   return json({id:requestId,referenceVerified:true,statusControl:source.has_copy_authorization===true||source.state!=='complete'});
 }
-async function typedCopyStatus(a:Actor,b:Record<string,unknown>,req:Request){
+async function typedCopyStatus(a:Actor,b:Record<string,unknown>,req:Request,statusDeadline?:number){
   const {type,id,requestId,language,sessionHash}=await typedCopySource(a,b,req);
   const actions=copyActions({database:{query:(sql,args)=>pool().query(sql,args)},transaction:run=>transaction(c=>run({query:(sql,args)=>c.query(sql,args)})),secret:()=>process.env.SESSION_SECRET});
-  const recovered=await actions.recover(requestId,a.id,sessionHash,language,Date.now()+25000);
+  const recovered=await actions.recover(requestId,a.id,sessionHash,language,Math.min(Date.now()+25000,statusDeadline??Infinity));
   if(!recovered)return json({id:requestId,reply:language==='es'?'No se pudo verificar el resultado de la solicitud original. Esta consulta no volvio a enviarla.':'The original request outcome could not be verified. This check did not submit it again.',inventoryPosted:false,shippingPreflights:[],shippingCopy:{version:1,status:'unknown',requestId,orderId:null,station:null,postagePurchased:false,physicalPrintVerified:false,reconciled:true}});
   await transaction(async c=>{
     // This is a receipt update only: preserve the original processing/retry
@@ -429,7 +430,7 @@ async function typedCopyStatus(a:Actor,b:Record<string,unknown>,req:Request){
 const VOICE_COPY_EXECUTION_ENABLED=true;
 const voiceCopyDispatchEnabled=()=>VOICE_COPY_EXECUTION_ENABLED&&typedCopyDispatchEnabled()&&process.env.WW_AI_VOICE_COPY_DISABLED!=='1';
 type VoiceSource={evidenceId:string;sourceHash:string;transcriptHash:string;targetOrderId:string|null};
-type CopyCaller={allowShippingCopy:boolean;sessionHash:string;voiceSource?:VoiceSource;dispatchAuthority?:boolean;deadline?:number};
+type CopyCaller={allowShippingCopy:boolean;sessionHash:string;voiceSource?:VoiceSource;dispatchAuthority?:boolean;deadline?:number;readPriorCopyStatus?:(deadline:number)=>Promise<OriginalCopyStatusAnswer>};
 async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowShippingCopy:false,sessionHash:''}) {
   ensure(uuid(b.id),'request_id','Invalid question ID');
   const type=text(b.entityType,20),id=text(b.entityId,100),rawMessage=text(b.message,12000),message=caller.voiceSource?rawMessage:rawMessage.trim();
@@ -497,7 +498,15 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
     }
     if(claimed.reply){
       const saved=(await pool().query("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND entity_id=$1 AND actor_id=$2 AND details->>'entityType'=$3 AND details->>'entityId'=$4 ORDER BY created_at DESC LIMIT 1",[b.id,a.id,type,id])).rows[0]?.details;
-      return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(saved?.shippingPreflights)?saved.shippingPreflights:[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{})});
+      return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(saved?.shippingPreflights)?saved.shippingPreflights:[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{}),...(saved?.originalCopyStatus?{originalCopyStatus:saved.originalCopyStatus}:{})});
+    }
+    if(voice&&caller.readPriorCopyStatus&&originalCopyStatusQuestion(message)){
+      const result=await caller.readPriorCopyStatus(deadline);
+      await transaction(async c=>{
+        await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,result.reply]);
+        await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,shippingPreflights:[],originalCopyStatus:result.originalCopyStatus,answerMode:'recorded_original_copy_status'});
+      });
+      return json({...result,inventoryPosted:false,shippingPreflights:[]});
     }
     await entity(type,id);
     if(genericLabelRequest(message)){
@@ -673,7 +682,7 @@ function sameVoiceInput(b:Record<string,unknown>,saved:VoiceRequestBinding){
   ensure(b.evidenceId===saved.evidenceId&&b.entityType===saved.entityType&&b.entityId===saved.entityId&&b.isTest===saved.isTest&&voiceTarget(b.shippingOrderId)===(saved.targetOrderId??null)&&JSON.stringify(copyRoute(b.shippingRoute))===JSON.stringify(copyRoute(saved.route)),
     'voice_context','This request belongs to its original recording and destination / Esta solicitud pertenece a su grabación y destino originales.',409);
 }
-async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:string){
+async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:string,statusDeadline?:number):Promise<Response>{
   const identity={requestId:String(b.id),actorId:a.id,sessionHash:aiSessionHash(req)},requests=recordedVoice(a);
   if(op==='voice-reserve'){
     const isTest=b.isTest===true||/^ww-ai-verification-/i.test(a.id);
@@ -697,12 +706,12 @@ async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:stri
     const before=await requests.read(identity);
     const language=b.language==='es'?'es':'en';
     const actions=copyActions({database:{query:(sql,args)=>pool().query(sql,args)},transaction:run=>transaction(c=>run({query:(sql,args)=>c.query(sql,args)})),secret:()=>process.env.SESSION_SECRET});
-    const recovered=await actions.recover(identity.requestId,a.id,identity.sessionHash,language,Date.now()+25000);
+    const recovered=await actions.recover(identity.requestId,a.id,identity.sessionHash,language,Math.min(Date.now()+25000,statusDeadline??Infinity));
     if(recovered)return json({id:b.id,evidenceId:before.binding.evidenceId,...(before.message?{transcript:before.message}:{}),status:'complete',...recovered});
     const chat=(await pool().query("SELECT reply,state FROM ww_ai_chat_requests WHERE id=$1 AND actor_id=$2 AND entity_type=$3 AND entity_id=$4",[b.id,a.id,before.binding.entityType,before.binding.entityId])).rows[0];
     const saved=chat?.state==='complete'?(await pool().query("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND actor_id=$1 AND entity_id=$2 ORDER BY created_at DESC LIMIT 1",[a.id,b.id])).rows[0]?.details:null;
     const state=chat?.state==='complete'?'complete':chat?.state==='failed'||before.state==='failed'||!chat&&Date.now()>=Date.parse(before.binding.expiresAt)?'failed':before.state==='cancelled'?'cancelled':'pending';
-    return json({id:b.id,evidenceId:before.binding.evidenceId,...(before.message?{transcript:before.message}:{}),status:state,...(chat?.state==='complete'?{reply:chat.reply,shippingPreflights:saved?.shippingPreflights||[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{})}:{})});
+    return json({id:b.id,evidenceId:before.binding.evidenceId,...(before.message?{transcript:before.message}:{}),status:state,...(chat?.state==='complete'?{reply:chat.reply,shippingPreflights:saved?.shippingPreflights||[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{}),...(saved?.originalCopyStatus?{originalCopyStatus:saved.originalCopyStatus}:{})}:{})});
   }
   if(op==='voice-status')return await voiceStatus();
   if(op==='voice-copy-preview'){
@@ -725,7 +734,13 @@ async function voiceRequest(a:Actor,b:Record<string,unknown>,req:Request,op:stri
   });
   if(!claimed)return await voiceStatus();
   const response=await assist(a,{id:saved.requestId,entityType:saved.entityType,entityId:saved.entityId,message:original.message,isTest:saved.isTest,shippingRoute:saved.route,language:b.language},{
-    allowShippingCopy:true,sessionHash:identity.sessionHash,voiceSource:{evidenceId:saved.evidenceId,sourceHash:original.sourceHash!,transcriptHash:original.transcriptHash!,targetOrderId:saved.targetOrderId??null},dispatchAuthority:saved.dispatchAuthority,deadline
+    allowShippingCopy:true,sessionHash:identity.sessionHash,voiceSource:{evidenceId:saved.evidenceId,sourceHash:original.sourceHash!,transcriptHash:original.transcriptHash!,targetOrderId:saved.targetOrderId??null},dispatchAuthority:saved.dispatchAuthority,deadline,
+    readPriorCopyStatus:readDeadline=>readOriginalCopyStatus({actorId:a.id,sessionHash:identity.sessionHash,entityType:saved.entityType,entityId:saved.entityId,
+      currentRequestId:saved.requestId,askedAt:saved.createdAt,isTest:saved.isTest,language:b.language==='es'?'es':'en',deadline:readDeadline},{
+      query:(sql,args)=>pool().query(sql,args),
+      typed:(body,limit)=>typedCopyStatus(a,body,req,limit),
+      voice:(body,limit)=>voiceRequest(a,body,req,'voice-status',limit)
+    })
   });
   return json({...await response.json(),id:saved.requestId,evidenceId:saved.evidenceId,transcript:original.message,status:'complete'},response.status);
 }

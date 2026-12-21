@@ -126,6 +126,95 @@ async function uploadVoice(f:any,b:Record<string,unknown>){
  assert.equal((await f.call({id:b.evidenceId,seq:0,data:wav.toString('base64')},'a','chunk')).response.status,200);
  assert.equal((await f.call({id:b.evidenceId},'a','finalize')).response.status,200);
 }
+
+async function recordedStatusQuestion(f:Awaited<ReturnType<typeof fixture>>,message:string,language='en',changes:Record<string,unknown>={}){
+ const b=voiceBody(f,{shippingOrderId:null,language,...changes});
+ assert.equal((await f.call(b,'a','voice-reserve')).response.status,201);
+ await uploadVoice(f,b);f.setAsr(message);
+ const result=await f.call({...b,message:'Client text is not the recorded question.'},'a','voice-assist');
+ assert.equal(result.response.status,200,JSON.stringify(result.body));
+ return {b,...result};
+}
+
+test('recorded status follow-up reads a voice original and retains its separate new ASR with status-only recovery',async()=>{
+ for(const [question,language] of [['  Did that print? \n','en'],['¿Ya se imprimió esa etiqueta?','es']]){
+  const f=await fixture();
+  try{
+   const original=voiceBody(f);await f.call(original,'a','voice-reserve');await uploadVoice(f,original);f.setAsr(EN);
+   const first=await f.call(original,'a','voice-assist');assert.equal(first.body.shippingCopy.status,'queued');
+   const before={...f.calls},asr=f.getAsrCalls(),r=await recordedStatusQuestion(f,question,language);
+   assert.equal(r.body.id,r.b.id);assert.equal(r.body.transcript,question);assert.equal(r.body.shippingCopy,undefined);
+   assert.equal(r.body.originalCopyStatus.originalRequestId,original.id);assert.equal(r.body.originalCopyStatus.sourceKind,'recorded_voice');
+   assert.equal(r.body.originalCopyStatus.status,'queued');assert.equal(r.body.originalCopyStatus.physicalPrintVerified,false);
+   assert.equal(f.calls.gets,before.gets+1);assert.equal(f.getAsrCalls(),asr+1);
+   for(const key of ['semantic','genericModel','posts','preflight','printers','ops'] as const)assert.equal(f.calls[key],before[key],key);
+   const rows=(await f.db.query<Record<string,unknown>>('SELECT id,message,state FROM ww_ai_chat_requests WHERE id IN ($1,$2) ORDER BY id',[original.id,r.b.id])).rows;
+   assert.equal(rows.find(row=>row.id===original.id)?.message,EN);assert.equal(rows.find(row=>row.id===r.b.id)?.message,question);
+   assert.equal(await f.count('ww_ai_shipping_copy_authorizations',r.b.id),0);
+   assert.equal((await f.db.query<Record<string,unknown>>('SELECT transcript FROM ww_ai_evidence WHERE id=$1',[r.b.evidenceId])).rows[0].transcript,question);
+   const calls={...f.calls},status=await f.call(r.b,'a','voice-status');
+   assert.equal(status.body.transcript,question);assert.deepEqual(status.body.originalCopyStatus,r.body.originalCopyStatus);
+   assert.deepEqual(f.calls,calls);assert.equal(f.getAsrCalls(),asr+1);
+  }finally{await f.close();}
+ }
+});
+
+test('recorded status follow-up routes a typed original through its existing native status source',async()=>{
+ const f=await fixture();
+ try{
+  const original=f.request();await f.call(original);const before={...f.calls};
+  const r=await recordedStatusQuestion(f,'What happened to that label request?');
+  assert.equal(r.body.originalCopyStatus.originalRequestId,original.id);assert.equal(r.body.originalCopyStatus.sourceKind,'typed');
+  assert.equal(r.body.originalCopyStatus.status,'queued');assert.equal(r.body.shippingCopy,undefined);
+  assert.equal(f.calls.gets,before.gets+1);assert.equal(f.calls.posts,before.posts);assert.equal(f.calls.semantic,before.semantic);assert.equal(f.calls.genericModel,before.genericModel);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',r.b.id),0);
+ }finally{await f.close();}
+});
+
+test('recorded status follow-up clarifies none multiple other-session or test sources without model or copy work',async()=>{
+ for(const mode of ['none','multiple','other-session','test']){
+  const f=await fixture();
+  try{
+   if(mode!=='none'){
+    const original=f.request();await f.call(original);
+    if(mode==='multiple')await f.call(f.request());
+    if(mode==='other-session')await f.db.query('UPDATE ww_ai_shipping_copy_authorizations SET session_hash=$1 WHERE request_id=$2',[digest(users.aOtherSession.token),original.id]);
+   }
+   const before={...f.calls},r=await recordedStatusQuestion(f,'Did that print?','en',{isTest:mode==='test'});
+   assert.equal(r.body.originalCopyStatus.status,'clarification',mode);assert.equal(r.body.originalCopyStatus.originalRequestId,undefined);
+   for(const key of ['semantic','genericModel','posts','gets','preflight','printers','ops'] as const)assert.equal(f.calls[key],before[key],mode+':'+key);
+   assert.equal(await f.count('ww_ai_shipping_copy_authorizations',r.b.id),0);
+  }finally{await f.close();}
+ }
+});
+
+test('recorded status follow-up cannot replace an incompatible voice source with the typed loader or another submission',async()=>{
+ const f=await fixture();
+ try{
+  const original=voiceBody(f);await f.call(original,'a','voice-reserve');await uploadVoice(f,original);f.setAsr(EN);await f.call(original,'a','voice-assist');
+  await f.db.query("UPDATE ww_ai_audit SET details=jsonb_set(details,'{voiceSource,evidenceId}',to_jsonb($1::text)) WHERE action='assist_caller_bound' AND entity_id=$2",[randomUUID(),original.id]);
+  const before={...f.calls},r=await recordedStatusQuestion(f,'Did that print?');
+  assert.equal(r.body.originalCopyStatus.status,'unavailable');assert.equal(r.body.originalCopyStatus.originalRequestId,original.id);
+  for(const key of ['semantic','genericModel','posts','gets','preflight','printers','ops'] as const)assert.equal(f.calls[key],before[key],key);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',r.b.id),0);
+ }finally{await f.close();}
+});
+
+test('recorded status follow-up excludes a copy begun during ASR processing or at an equal reservation time',async()=>{
+ for(const ordering of ['later','equal']){
+  const f=await fixture();
+  try{
+   const b=voiceBody(f,{shippingOrderId:null});assert.equal((await f.call(b,'a','voice-reserve')).response.status,201);
+   const original=f.request();await f.call(original);
+   if(ordering==='equal')await f.db.query("UPDATE ww_ai_chat_requests SET created_at=(SELECT created_at FROM ww_ai_audit WHERE action='voice_request_reserved' AND entity_id=$1 ORDER BY id ASC LIMIT 1) WHERE id=$2",[b.id,original.id]);
+   const before={...f.calls};await uploadVoice(f,b);f.setAsr('Did that print?');
+   const result=await f.call(b,'a','voice-assist');assert.equal(result.response.status,200,JSON.stringify(result.body));
+   assert.equal(result.body.originalCopyStatus.status,'clarification',ordering);assert.equal(result.body.originalCopyStatus.originalRequestId,undefined);
+   for(const key of ['semantic','genericModel','posts','gets','preflight','printers','ops'] as const)assert.equal(f.calls[key],before[key],ordering+':'+key);
+   assert.equal(await f.count('ww_ai_shipping_copy_authorizations',b.id),0);
+  }finally{await f.close();}
+ }
+});
 test('voice test transport retains final server ASR, ignores supplied text, and status/archive paths never execute',async()=>{
  const f=await fixture();
  try{
