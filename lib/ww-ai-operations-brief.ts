@@ -19,7 +19,8 @@ const counts=z.object({allOrders:integer,notCancelledOrders:integer,cancelledOrd
 const orders=z.object({available:z.literal(true),source:z.literal('Wild Wolf synced TikTok customer orders'),channel:z.literal('TikTok'),metric:z.literal('distinct_orders_created'),
   date:z.string().regex(/^20\d{2}-\d{2}-\d{2}$/),timeZone:z.literal('America/New_York'),skuId:z.null(),sourceQueriedAt:iso,retrievedAt:iso,
   sourceCoverage:z.literal('complete_for_synced_database_day'),liveMarketplaceCompleteness:z.literal('unknown'),syncWatermark:z.null(),counts,units:z.null()});
-type OrderSnapshot=z.infer<typeof orders>;
+export const operationsBriefOrderSnapshotSchema=orders.strict();
+export type OrderSnapshot=z.infer<typeof orders>;
 type SavedSnapshot=z.infer<typeof saved>;
 type Input={requestId:string;actorId:string;sessionHash:string;entityType:string;entityId:string;isTest:boolean;language:'en'|'es';deadline:number};
 type Dependencies={authorize:()=>Promise<boolean>;readOrders:(daySnapshot:Date)=>Promise<unknown>;readSavedWork:(deadline:number)=>Promise<unknown>;now?:()=>number};
