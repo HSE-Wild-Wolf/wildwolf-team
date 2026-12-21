@@ -177,6 +177,53 @@ test('work resume typed withholds incompatible original sources and excludes oth
   assert.deepEqual(f.calls,before);
  }finally{await f.close();}
 });
+test('resume selection typed checks the second saved original once and caches its dated source answer',async()=>{
+ const f=await fixture();
+ try{
+  const first=f.request(),second=f.request({message:ES});await f.call(first);await f.call(second);
+  const resume=f.request({message:'Where did we leave off?'}),list=await f.call(resume);
+  assert.equal(list.body.workResume.entries.length,2);
+  const selected=list.body.workResume.entries[1].requestId;
+  const original=(await f.db.query<Record<string,unknown>>('SELECT * FROM ww_ai_chat_requests WHERE id=$1',[selected])).rows[0];
+  const before={...f.calls},question=f.request({message:'Check the second request'}),r=await f.call(question);
+  assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.originalCopyStatus.status,'queued');
+  assert.equal(r.body.originalCopyStatus.originalRequestId,selected);assert.equal(r.body.originalCopyStatus.resumeRequestId,resume.id);
+  assert.equal(r.body.originalCopyStatus.selection,2);assert.equal(r.body.originalCopyStatus.sourceKind,'typed');assert.equal(r.body.shippingCopy,undefined);
+  assert.equal(f.calls.gets,before.gets+1);
+  for(const key of ['semantic','genericModel','posts','preflight','printers','ops'] as const)assert.equal(f.calls[key],before[key],key);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',question.id),0);
+  const after=(await f.db.query<Record<string,unknown>>('SELECT * FROM ww_ai_chat_requests WHERE id=$1',[selected])).rows[0];
+  for(const key of ['id','actor_id','entity_type','entity_id','message','state','created_at','updated_at'])assert.deepEqual(after[key],original[key],key);
+  const calls={...f.calls},again=await f.call(question);assert.deepEqual(again.body.originalCopyStatus,r.body.originalCopyStatus);assert.deepEqual(f.calls,calls);
+ }finally{await f.close();}
+});
+
+test('resume selection typed clarifies missing stale intervening out of range or different session lists without model or provider work',async()=>{
+ for(const mode of ['missing','stale','topic','range','session','test']){
+  const f=await fixture();
+  try{
+   await f.call(f.request());const resume=f.request({message:'Where did we leave off?'});
+   if(mode!=='missing')assert.equal((await f.call(resume)).body.workResume.status,'available');
+   if(mode==='stale')await f.db.query("UPDATE ww_ai_audit SET created_at=now()-interval '31 minutes' WHERE action='employee_assisted' AND entity_id=$1",[resume.id]);
+   if(mode==='topic')await f.call(f.request({message:'How should I organize tomorrow?'}));
+   const before={...f.calls},r=await f.call(f.request({message:mode==='range'?'Check the third request':'Check the first request',isTest:mode==='test'}),mode==='session'?'aOtherSession':'a');
+   assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.originalCopyStatus.status,'clarification',mode);
+   assert.equal(r.body.originalCopyStatus.originalRequestId,undefined);assert.deepEqual(f.calls,before,mode);
+  }finally{await f.close();}
+ }
+});
+
+test('resume selection typed rejects an altered original source association without a fallback or new grant',async()=>{
+ const f=await fixture();
+ try{
+  const original=f.request();await f.call(original);await f.call(f.request({message:'Where did we leave off?'}));
+  await f.db.query("UPDATE ww_ai_audit SET details=jsonb_set(details,'{mode}','\"voice_copy_capable\"'::jsonb) WHERE action='assist_caller_bound' AND entity_id=$1",[original.id]);
+  const before={...f.calls},question=f.request({message:'Check the first request'}),r=await f.call(question);
+  assert.equal(r.body.originalCopyStatus.status,'unavailable');assert.equal(r.body.shippingCopy,undefined);assert.deepEqual(f.calls,before);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',question.id),0);
+ }finally{await f.close();}
+});
+
 test('same request retries reconcile status only and altered route, actor or context cannot redirect it',async()=>{
   const f=await fixture();
   try{

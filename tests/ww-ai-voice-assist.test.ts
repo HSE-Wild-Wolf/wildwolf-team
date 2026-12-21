@@ -246,6 +246,40 @@ test('work resume recorded question excludes requests begun during its pending A
   }finally{await f.close();}
  }
 });
+test('resume selection recorded Spanish chooses the second mixed-source original and recovers its own ASR without repeating status',async()=>{
+ const f=await fixture();
+ try{
+  const voice=voiceBody(f);await f.call(voice,'a','voice-reserve');await uploadVoice(f,voice);f.setAsr(EN);await f.call(voice,'a','voice-assist');
+  await f.call(f.request());const resume=await recordedStatusQuestion(f,'¿Dónde nos quedamos?','es');
+  assert.equal(resume.body.workResume.entries.length,2);assert.equal(resume.body.workResume.entries[1].requestId,voice.id);
+  const before={...f.calls},asr=f.getAsrCalls(),raw='  Revisa la segunda solicitud. \n';
+  const r=await recordedStatusQuestion(f,raw,'es');assert.equal(r.body.originalCopyStatus.status,'queued');
+  assert.equal(r.body.originalCopyStatus.originalRequestId,voice.id);assert.equal(r.body.originalCopyStatus.sourceKind,'recorded_voice');
+  assert.equal(r.body.originalCopyStatus.resumeRequestId,resume.b.id);assert.equal(r.body.originalCopyStatus.selection,2);
+  assert.equal(r.body.transcript,raw);assert.equal(r.body.shippingCopy,undefined);assert.equal(f.calls.gets,before.gets+1);assert.equal(f.getAsrCalls(),asr+1);
+  for(const key of ['semantic','genericModel','posts','preflight','printers','ops'] as const)assert.equal(f.calls[key],before[key],key);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',r.b.id),0);
+  assert.equal((await f.db.query<Record<string,unknown>>('SELECT transcript FROM ww_ai_evidence WHERE id=$1',[r.b.evidenceId])).rows[0].transcript,raw);
+  const calls={...f.calls},status=await f.call(r.b,'a','voice-status');assert.deepEqual(status.body.originalCopyStatus,r.body.originalCopyStatus);
+  assert.equal(status.body.transcript,raw);assert.deepEqual(f.calls,calls);assert.equal(f.getAsrCalls(),asr+1);
+ }finally{await f.close();}
+});
+
+test('resume selection recorded pending intervening turns and a list completed at the new reservation cutoff clarify without polling',async()=>{
+ for(const mode of ['pending','equal']){
+  const f=await fixture();
+  try{
+   await f.call(f.request());const resume=f.request({message:'Where did we leave off?'});await f.call(resume);
+   if(mode==='pending')await f.call(voiceBody(f,{shippingOrderId:null}),'a','voice-reserve');
+   const b=voiceBody(f,{shippingOrderId:null});await f.call(b,'a','voice-reserve');
+   if(mode==='equal')await f.db.query("UPDATE ww_ai_audit SET created_at=(SELECT created_at FROM ww_ai_audit WHERE action='voice_request_reserved' AND entity_id=$1 ORDER BY id ASC LIMIT 1) WHERE action='employee_assisted' AND entity_id=$2",[b.id,resume.id]);
+   const before={...f.calls};await uploadVoice(f,b);f.setAsr('Check the first request');const r=await f.call(b,'a','voice-assist');
+   assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.originalCopyStatus.status,'clarification',mode);
+   assert.equal(r.body.originalCopyStatus.originalRequestId,undefined);assert.deepEqual(f.calls,before,mode);
+  }finally{await f.close();}
+ }
+});
+
 test('voice test transport retains final server ASR, ignores supplied text, and status/archive paths never execute',async()=>{
  const f=await fixture();
  try{
