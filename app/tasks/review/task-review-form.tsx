@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useTransition } from "react";
 import type { FormEvent } from "react";
 import { submitTaskSourceReviewAction, submitRecordedVoiceTaskSourceReviewAction } from "@/lib/actions/task-source";
+import { prepareTaskSourceDraftAction, prepareRecordedVoiceTaskSourceDraftAction } from "@/lib/actions/task-draft";
 import { canonicalTaskReviewDestination } from "@/lib/task-review-destination";
 import { canonicalRecordedVoiceTaskReviewDestination } from "@/lib/recorded-voice-task-review-destination";
 import type { TaskSubmissionReceipt } from "@/lib/task-submission-receipt";
@@ -12,7 +13,7 @@ import SubmissionReceipt from "./submission-receipt";
 type SourceKind = "typed" | "recorded_voice";
 type Props = {
   sourceKind?: SourceKind;
-  actorId: string; sourceId: string; language: "en" | "es";
+  actorId: string; sourceId: string; sourceHash?: string; language: "en" | "es";
   people: readonly { id: string; name: string }[];
   departments: readonly { id: string; name: string }[];
 };
@@ -64,16 +65,19 @@ export default function TaskReviewForm(props: Props) {
   if (sourceKind !== "typed" && sourceKind !== "recorded_voice") return <p role="alert">
     {props.language === "es" ? "Esta solicitud guardada no está disponible para el perfil actual." : "This saved request is unavailable for the current profile."}
   </p>;
-  return <TaskEditor key={JSON.stringify([sourceKind, props.actorId, props.sourceId])} {...props} sourceKind={sourceKind}/>;
+  return <TaskEditor key={JSON.stringify([sourceKind, props.actorId, props.sourceId, props.sourceHash ?? null])} {...props} sourceKind={sourceKind}/>;
 }
 
-function TaskEditor({ sourceKind, sourceId, people, departments, language }: Props & { sourceKind: SourceKind }) {
+function TaskEditor({ sourceKind, actorId, sourceId, sourceHash, people, departments, language }: Props & { sourceKind: SourceKind }) {
   const es = language === "es";
   const [title, setTitle] = useState(""), [details, setDetails] = useState("");
   const [target, setTarget] = useState<Target>(""), [personId, setPersonId] = useState(""), [departmentId, setDepartmentId] = useState("");
   const [phase, setPhase] = useState<"editing" | "pending" | "blocked" | "submitted">("editing");
   const [error, setError] = useState<TaskSourceSubmissionCode | null>(null), [receipt, setReceipt] = useState<TaskSubmissionReceipt | null>(null);
-  const locked = useRef(false), alive = useRef(true);
+  const locked = useRef(false), alive = useRef(true), preparing = useRef(false);
+  const draftEdits = useRef({revision:0,title:"",details:""});
+  const [draftPending,setDraftPending] = useState(false), [draftNotice,setDraftNotice] = useState<string|null>(null);
+  const [draftQuote,setDraftQuote] = useState<string|null>(null);
   const [transitionPending, startTransition] = useTransition();
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const voice = sourceKind === "recorded_voice";
@@ -83,9 +87,41 @@ function TaskEditor({ sourceKind, sourceId, people, departments, language }: Pro
   const initialUrl = canonicalDestination(destinationPath + "?source=" + encodeURIComponent(sourceId));
   const statusUrl = canonicalDestination(destinationPath + "?source=" + encodeURIComponent(sourceId) + "&mode=status");
   const statusLink = <a className="inline-block mt-4 underline" href={statusUrl}>{es ? "Revisar el estado guardado" : "Check saved status"}</a>;
+  const canPrepare = typeof sourceHash === "string" && /^[a-f0-9]{64}$/.test(sourceHash);
+  function prepareDraft() {
+    if (!alive.current || locked.current || preparing.current || phase !== "editing" || transitionPending ||
+      !canPrepare || draftEdits.current.title !== "" || draftEdits.current.details !== "") return;
+    if (canonicalDestination(window.location.pathname + window.location.search) !== initialUrl) return;
+    preparing.current = true; const revision = draftEdits.current.revision;
+    setDraftPending(true); setDraftNotice(null); setDraftQuote(null);
+    startTransition(async () => {
+      const failed = es ? "No se pudo preparar el borrador. Puedes escribir la tarea manualmente." : "The draft could not be prepared. You can enter the task manually.";
+      try {
+        const result = await (voice ? prepareRecordedVoiceTaskSourceDraftAction : prepareTaskSourceDraftAction)(sourceId);
+        if (!alive.current || canonicalDestination(window.location.pathname + window.location.search) !== initialUrl) return;
+        if (draftEdits.current.revision !== revision) {
+          setDraftNotice(es ? "Conservamos tus cambios; el borrador no los reemplazó." : "Your edits were kept; the draft did not replace them."); return;
+        }
+        const ready = dataRecord(result,["sourceKind","sourceId","actorId","sourceHash","kind","title","details","supportingText"]);
+        const clarify = dataRecord(result,["sourceKind","sourceId","actorId","sourceHash","kind","question"]);
+        const binding = ready || clarify;
+        if (!binding || binding.sourceKind !== sourceKind || binding.sourceId !== sourceId ||
+          binding.actorId !== actorId || binding.sourceHash !== sourceHash) { setDraftNotice(failed); return; }
+        if (ready?.kind === "prepared" && text(ready.title,200) && ready.title.trim() &&
+          (ready.details === null || text(ready.details,2000)) && text(ready.supportingText,2000) && ready.supportingText.trim()) {
+          draftEdits.current = {revision,title:ready.title,details:ready.details === null ? "" : ready.details};
+          setTitle(ready.title); setDetails(ready.details === null ? "" : ready.details); setDraftQuote(ready.supportingText);
+          setDraftNotice(es ? "Borrador de IA preparado. Revisa el texto y elige un destinatario antes de asignar." : "AI draft prepared. Review the text and choose a recipient before assigning.");
+        } else if (clarify?.kind === "clarify" && text(clarify.question,500) && clarify.question.trim()) {
+          setDraftNotice(clarify.question);
+        } else setDraftNotice(failed);
+      } catch { if (alive.current) setDraftNotice(failed); }
+      finally { preparing.current = false; if (alive.current) setDraftPending(false); }
+    });
+  }
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!alive.current || locked.current || phase !== "editing" || transitionPending) return;
+    if (!alive.current || locked.current || preparing.current || phase !== "editing" || transitionPending) return;
     locked.current = true;
     setPhase("pending"); setError(null);
     try {
@@ -140,12 +176,18 @@ function TaskEditor({ sourceKind, sourceId, people, departments, language }: Pro
       </details>{statusLink}
     </section>;
   }
-  const disabled = phase !== "editing" || transitionPending;
+  const disabled = phase !== "editing" || transitionPending || draftPending;
   const fieldClass = "block w-full mt-1 rounded-md border border-neutral-400 bg-white text-black px-3 py-2";
   return <form method="post" onSubmit={submit} className="max-w-xl space-y-4 text-black" aria-label={es ? "Revisar una tarea" : "Review a task"}>
     <fieldset disabled={disabled} className="space-y-4">
-      <label className="block" htmlFor="task-review-title">{es ? "Tarea" : "Task"}<input id="task-review-title" name="title" className={fieldClass} value={title} onChange={(event) => setTitle(event.target.value)} maxLength={200} required autoComplete="off"/></label>
-      <label className="block" htmlFor="task-review-details">{es ? "Detalles (opcional)" : "Details (optional)"}<textarea id="task-review-details" name="details" className={fieldClass} value={details} onChange={(event) => setDetails(event.target.value)} maxLength={2000} rows={4}/></label>
+      {canPrepare && <button type="button" data-task-draft="prepare" disabled={disabled || title !== "" || details !== ""} onClick={prepareDraft}
+        className="rounded-lg border border-orange-500 px-4 py-2 disabled:opacity-60">
+        {draftPending ? (es ? "Preparando borrador…" : "Preparing draft…") : (es ? "Preparar borrador desde la solicitud" : "Prepare draft from request")}
+      </button>}
+      {draftNotice && <p role="status">{draftNotice}</p>}
+      {draftQuote && <details><summary>{es ? "Texto original usado para el borrador" : "Original excerpt used for this draft"}</summary><blockquote className="whitespace-pre-wrap break-words">{draftQuote}</blockquote></details>}
+      <label className="block" htmlFor="task-review-title">{es ? "Tarea" : "Task"}<input id="task-review-title" name="title" className={fieldClass} value={title} onChange={(event) => { draftEdits.current = {...draftEdits.current,title:event.target.value,revision:draftEdits.current.revision+1}; setTitle(event.target.value); }} maxLength={200} required autoComplete="off"/></label>
+      <label className="block" htmlFor="task-review-details">{es ? "Detalles (opcional)" : "Details (optional)"}<textarea id="task-review-details" name="details" className={fieldClass} value={details} onChange={(event) => { draftEdits.current = {...draftEdits.current,details:event.target.value,revision:draftEdits.current.revision+1}; setDetails(event.target.value); }} maxLength={2000} rows={4}/></label>
       <label className="block" htmlFor="task-review-target">{es ? "Elige a quién asignar esta tarea" : "Choose who this task is for"}
         <select id="task-review-target" name="target" className={fieldClass} value={target} required onChange={(event) => { setTarget(event.target.value as Target); setPersonId(""); setDepartmentId(""); }}>
           <option value="" disabled>{es ? "Elige un destinatario" : "Choose a target"}</option>

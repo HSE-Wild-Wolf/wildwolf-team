@@ -92,7 +92,7 @@ export default async function RecordedVoiceTaskReviewPage({
   }
   return <AppShell>
     {heading}<p className="mb-4">{es ? "Abrir esta revisión no asigna una tarea ni envía una notificación." : "Opening this review does not assign a task or send a notification."}</p>{original}
-    <TaskReviewForm sourceKind="recorded_voice" actorId={user.id} sourceId={reference.chatRequestId} language={language}
+    <TaskReviewForm sourceKind="recorded_voice" actorId={user.id} sourceId={reference.chatRequestId} sourceHash={review.source.transcript.sha256} language={language}
       people={people.map((person) => ({ id: person.id, name: person.name }))}
       departments={departments.map((department) => ({ id: department.id, name: department.name }))}/>
   </AppShell>;

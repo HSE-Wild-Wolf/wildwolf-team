@@ -9,7 +9,7 @@ import {renderToStaticMarkup} from 'react-dom/server';
 import * as destination from '../lib/task-review-destination';
 import * as voiceDestination from '../lib/recorded-voice-task-review-destination';
 type Data=Record<string,unknown>;
-type Props={actorId:string;sourceId:string;people:Array<{id:string;name:string}>;departments:Array<{id:string;name:string}>;language:'en'|'es';sourceKind?:'typed'|'recorded_voice'};
+type Props={actorId:string;sourceId:string;people:Array<{id:string;name:string}>;departments:Array<{id:string;name:string}>;language:'en'|'es';sourceKind?:'typed'|'recorded_voice';sourceHash?:string};
 const ID='8a1db44f-9cce-4702-9381-ff6f848a1135',OTHER='2d5759b7-f23c-43a2-8574-f45becf4316b',ACTOR='manager-a',PERSON='person-a',DEPT='department-a',DATE='2026-12-15T13:00:00.000Z';
 const INITIAL='/tasks/review?source='+ID,STATUS=INITIAL+'&mode=status';
 const props=(changes:Partial<Props>={}):Props=>({actorId:ACTOR,sourceId:ID,people:[{id:PERSON,name:'Person <script>raw()</script>'}],departments:[{id:DEPT,name:'Department <b>raw</b>'}],language:'en',...changes});
@@ -33,6 +33,7 @@ const instance=():Instance=>({slots:[],effects:new Map(),queue:[],cursor:0,pendi
 // React scheduling/concurrency, history persistence across real reloads or HTTP.
 function fixture(initial:Props=props(),options:{historyError?:boolean}={}){
  let active=instance(),current=initial,key:unknown=null,tree:React.ReactNode,mounted=true,prevented=0;
+ const draftCalls:Array<{kind:string;id:unknown}>=[];
  const events:string[]=[],history:string[]=[],calls:Array<{id:unknown;input:unknown}>=[],actionKinds:string[]=[],work:Array<Promise<unknown>>=[];
  const waiting:Array<{resolve:(value:unknown)=>void;reject:(error:unknown)=>void}>=[];
  const api={
@@ -48,8 +49,9 @@ function fixture(initial:Props=props(),options:{historyError?:boolean}={}){
  const runtime=from('react/jsx-runtime'),link=(p:Data)=>React.createElement('a',p);
  const receipt=evaluate('app/tasks/review/submission-receipt.tsx',{'react/jsx-runtime':runtime,'next/link':{default:link,__esModule:true}},windowMock).default;
  const invoke=(kind:string,id:unknown,input:unknown)=>{events.push('action');actionKinds.push(kind);calls.push({id,input});return new Promise<unknown>((resolve,reject)=>waiting.push({resolve,reject}));};
+ const invokeDraft=(kind:string,id:unknown)=>{events.push('draft');draftCalls.push({kind,id});return new Promise<unknown>((resolve,reject)=>waiting.push({resolve,reject}));};
  const exports=evaluate('app/tasks/review/task-review-form.tsx',{react:api,'react/jsx-runtime':runtime,'@/lib/task-review-destination':destination,'@/lib/recorded-voice-task-review-destination':voiceDestination,'./submission-receipt':{default:receipt,__esModule:true},
-  '@/lib/actions/task-source':{submitTaskSourceReviewAction:(id:unknown,input:unknown)=>invoke('typed',id,input),submitRecordedVoiceTaskSourceReviewAction:(id:unknown,input:unknown)=>invoke('recorded_voice',id,input)}},windowMock);
+  '@/lib/actions/task-source':{submitTaskSourceReviewAction:(id:unknown,input:unknown)=>invoke('typed',id,input),submitRecordedVoiceTaskSourceReviewAction:(id:unknown,input:unknown)=>invoke('recorded_voice',id,input)},'@/lib/actions/task-draft':{prepareTaskSourceDraftAction:(id:unknown)=>invokeDraft('typed',id),prepareRecordedVoiceTaskSourceDraftAction:(id:unknown)=>invokeDraft('recorded_voice',id)}},windowMock);
  const Component=exports.default as (p:Props)=>React.ReactElement;
  function cleanup(){for(const effect of active.effects.values())effect.cleanup?.();active.queue=[];}
  function paint(next:Props=current){mounted=true;current=next;active.cursor=0;const outer=Component(current);
@@ -64,7 +66,7 @@ function fixture(initial:Props=props(),options:{historyError?:boolean}={}){
  function submit(){const found=form();if(!found)return false;const handler=found.props.onSubmit as (event:unknown)=>void;handler({preventDefault(){prevented++;}});return true;}
  function edit(name:string,value:string){const field=node(name),target={value};(field.props.onChange as (event:unknown)=>void)({target,currentTarget:target});paint();}
  paint();
- return{events,history,calls,actionKinds,navigate,get tree(){return tree;},get prevented(){return prevented;},node,form,paint,submit,edit,unmount:()=>{cleanup();mounted=false;},html:()=>renderToStaticMarkup(tree),
+ return{events,history,calls,actionKinds,draftCalls,prepare(){const button=all(tree).find(n=>n.props['data-task-draft']==='prepare');assert.ok(button,'Expected explicit prepare control');(button.props.onClick as ()=>void)();paint();},navigate,get tree(){return tree;},get prevented(){return prevented;},node,form,paint,submit,edit,unmount:()=>{cleanup();mounted=false;},html:()=>renderToStaticMarkup(tree),
   async resolve(value:unknown,index=0){assert.ok(waiting[index]);waiting.splice(index,1)[0].resolve(value);await work.splice(index,1)[0];if(mounted)paint();},
   async reject(error:unknown,index=0){assert.ok(waiting[index]);waiting.splice(index,1)[0].reject(error);await work.splice(index,1)[0];if(mounted)paint();},
   ready(){edit('title','Edited <title>');edit('details','Edited details');edit('target','everyone');},
@@ -187,4 +189,58 @@ test('unknown sourceKind and cross-kind current URL never default to typed or di
  }
  const voice=fixture(props({sourceKind:'recorded_voice'}));voice.ready();voice.navigate(INITIAL);voice.submit();assert.equal(voice.calls.length,0);assert.deepEqual(voice.history,[]);
  const typed=fixture(props());typed.ready();typed.navigate(VOICE_INITIAL);typed.submit();assert.equal(typed.calls.length,0);assert.deepEqual(typed.history,[]);
+});
+
+const DRAFT_HASH='d'.repeat(64);
+const preparedDraft=(changes:Data={})=>({kind:'prepared',sourceKind:'typed',sourceId:ID,actorId:ACTOR,sourceHash:DRAFT_HASH,
+ title:'Count exactly 12 boxes',details:'Check order 001234.',supportingText:'Please count exactly 12 boxes for order 001234.',...changes});
+test('explicit preparation fills editable source-bound title/details in either language without choosing a target or assigning',async()=>{
+ for(const sourceKind of ['typed','recorded_voice'] as const)for(const language of ['en','es'] as const){
+  const f=fixture(props({sourceKind,language,sourceHash:DRAFT_HASH}));
+  assert.equal(f.draftCalls.length,0);assert.equal(f.calls.length,0);assert.equal(f.node('target').props.value,'');
+  f.prepare();assert.deepEqual(f.draftCalls,[{kind:sourceKind,id:ID}]);assert.equal(f.calls.length,0);assert.deepEqual(f.history,[]);
+  await f.resolve(preparedDraft({sourceKind}));assert.equal(f.node('title').props.value,'Count exactly 12 boxes');assert.equal(f.node('details').props.value,'Check order 001234.');
+  assert.equal(f.node('target').props.value,'');assert.equal(f.calls.length,0);assert.match(f.html(),/001234/);
+  f.edit('target','everyone');f.submit();assert.equal(f.calls.length,1);assert.equal((f.calls[0].input as Data).title,'Count exactly 12 boxes');
+  await f.resolve(saved());assert.equal(f.form(),undefined);
+ }
+});
+test('prepare is single-flight and blocks even a stale Save handler while the model draft is pending',async()=>{
+ const f=fixture(props({sourceHash:DRAFT_HASH})),submit=f.form()!.props.onSubmit as (event:unknown)=>void;
+ const button=all(f.tree).find(n=>n.props['data-task-draft']==='prepare')!,click=button.props.onClick as ()=>void;
+ click();click();submit({preventDefault(){}});f.paint();assert.equal(f.draftCalls.length,1);assert.equal(f.calls.length,0);
+ assert.equal(all(f.tree).find(n=>n.type==='fieldset')!.props.disabled,true);
+ await f.resolve(preparedDraft());assert.equal(f.calls.length,0);
+});
+test('preparation preserves selected recipients and cannot overwrite current or later manual edits',async()=>{
+ const f=fixture(props({sourceHash:DRAFT_HASH}));f.edit('target','person');f.edit('assignedToId',PERSON);f.prepare();
+ await f.resolve(preparedDraft());assert.equal(f.node('target').props.value,'person');assert.equal(f.node('assignedToId').props.value,PERSON);
+ const g=fixture(props({sourceHash:DRAFT_HASH})),stale=all(g.tree).find(n=>n.props['data-task-draft']==='prepare')!.props.onClick as ()=>void;
+ g.edit('title','My manual title');stale();assert.equal(g.draftCalls.length,0);
+ const h=fixture(props({sourceHash:DRAFT_HASH}));h.prepare();h.edit('details','A late manual edit');await h.resolve(preparedDraft());
+ assert.equal(h.node('title').props.value,'');assert.equal(h.node('details').props.value,'A late manual edit');assert.equal(h.calls.length,0);
+});
+test('draft results cannot cross actor/source/kind/hash boundaries or a changed navigation',async()=>{
+ for(const changes of [{actorId:'other-manager'},{sourceId:OTHER},{sourceKind:'recorded_voice'},{sourceHash:'a'.repeat(64)}]){
+  const f=fixture(props({sourceHash:DRAFT_HASH}));f.prepare();await f.resolve(preparedDraft(changes));
+  assert.equal(f.node('title').props.value,'');assert.equal(f.node('target').props.value,'');assert.equal(f.calls.length,0);
+ }
+ const f=fixture(props({sourceHash:DRAFT_HASH}));f.prepare();f.navigate(STATUS);await f.resolve(preparedDraft());assert.equal(f.node('title').props.value,'');
+ const g=fixture(props({sourceHash:DRAFT_HASH}));g.prepare();g.paint(props({sourceHash:DRAFT_HASH,actorId:'another-manager'}));
+ await g.resolve(preparedDraft());assert.equal(g.node('title').props.value,'');assert.equal(g.calls.length,0);
+ const h=fixture(props({sourceHash:DRAFT_HASH}));h.prepare();h.paint(props({sourceHash:'e'.repeat(64)}));
+ await h.resolve(preparedDraft());assert.equal(h.node('title').props.value,'');assert.equal(h.calls.length,0);
+});
+test('unavailable, malformed and rejected draft results keep manual editing available without any automatic Save',async()=>{
+ for(const value of [undefined,{kind:'unavailable'},preparedDraft({title:''}),preparedDraft({title:'x'.repeat(201)}),preparedDraft({assignedToId:PERSON}),preparedDraft({details:'bad\0details'})]){
+  const f=fixture(props({sourceHash:DRAFT_HASH}));f.prepare();await f.resolve(value);
+  assert.ok(f.form());assert.equal(f.node('title').props.value,'');assert.equal(f.calls.length,0);assert.equal(f.draftCalls.length,1);assert.deepEqual(f.history,[]);
+ }
+ const f=fixture(props({sourceHash:DRAFT_HASH}));f.prepare();await f.reject(Error('Synthetic private transport message'));
+ assert.ok(f.form());assert.doesNotMatch(f.html(),/Synthetic private/);assert.equal(f.calls.length,0);
+});
+test('clarification is escaped source-bound guidance and never a submitted Task',async()=>{
+ const f=fixture(props({sourceHash:DRAFT_HASH}));f.prepare();
+ await f.resolve({kind:'clarify',sourceKind:'typed',sourceId:ID,actorId:ACTOR,sourceHash:DRAFT_HASH,question:'Which <task> do you mean?'});
+ assert.match(f.html(),/Which &lt;task&gt; do you mean/);assert.equal(f.node('title').props.value,'');assert.equal(f.calls.length,0);assert.deepEqual(f.history,[]);
 });

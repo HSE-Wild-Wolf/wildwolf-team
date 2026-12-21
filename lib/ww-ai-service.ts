@@ -279,13 +279,26 @@ async function frame(a:Actor,b:Record<string,unknown>) {
     await c.query("UPDATE ww_ai_evidence SET processing_status='pending' WHERE id=$1 AND processing_status='complete'",[e.id]);
   });return json({received:true,id:e.id,seq});
 }
-async function reserveModelJob(a:Actor,operation:string,id:string) {
+async function reserveModelJob(a:Pick<Actor,'id'>,operation:string,id:string) {
   return transaction(async c=>{
     await c.query('SELECT pg_advisory_xact_lock(20261215)');
     const n=await c.query("SELECT count(*)::int AS total,count(*) FILTER(WHERE actor_id=$1)::int AS actor FROM ww_ai_model_usage WHERE created_at>now()-interval '24 hours'",[a.id]);
     ensure(n.rows[0].total<Number(process.env.WW_AI_DAILY_JOB_LIMIT || 1000) && n.rows[0].actor<150,'ai_daily_limit','The daily processing limit was reached. Evidence is saved; ask a manager / Se alcanzó el límite diario. La evidencia está guardada; avisa a gerencia.',429);
     const r=await c.query('INSERT INTO ww_ai_model_usage(actor_id,operation,entity_id) VALUES($1,$2,$3) RETURNING id',[a.id,operation,id]);return r.rows[0].id;
   });
+}
+// Server-library entry only. Native Task preparation authorizes its source first.
+// Reuse the existing global/per-actor reservation and usage ledger unchanged.
+export async function runTaskDraftModelJob<T extends {usage:unknown}>(actorId:string,sourceId:string,work:()=>Promise<T>):Promise<T>{
+  const job=await reserveModelJob({id:actorId},'task_draft',sourceId);
+  try{
+    const result=await work();
+    await pool().query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify(result.usage||{})]);
+    return result;
+  }catch(error){
+    await pool().query("UPDATE ww_ai_model_usage SET status='failed',completed_at=now() WHERE id=$1",[job]);
+    throw error;
+  }
 }
 async function modelContext(type:string,id:string,isTest:boolean) {
   const current=await entity(type,id);
