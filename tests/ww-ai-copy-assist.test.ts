@@ -27,7 +27,7 @@ function preflight(){
     scope:{resend:'unverified',combinedOrders:'unverified',documentBarcode:'unverified'},
     readOnly:true,postagePurchased:false,printQueued:false,physicalPrintVerified:false};
 }
-async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean}={}){
+async function fixture(options:{referenceMode?:'outage'|'source-change'|'invalid';lostAck?:boolean;failFinalReply?:boolean}={}){
   Object.assign(process.env,{NODE_ENV:'test',SESSION_SECRET:secret,OPENAI_API_KEY:'synthetic-never-live',WW_AI_OPS_READ_KEY:'synthetic-read-only',WW_AI_PROXY_SECRET:'synthetic-proxy-only'});
   const db=new PGlite(),events:string[]=[];
   await db.exec('CREATE TABLE "User"(id text PRIMARY KEY,name text,role text,"preferredLang" text,"pinHash" text,active boolean);CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
@@ -48,12 +48,28 @@ async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean}={}){
     return {rows:result.rows,rowCount:result.affectedRows||result.rows.length};
   };
   installAiTestPool({query,connect:async()=>({query,release(){}})} as unknown as Pool);
+  let referenceCalls=0;
   const originalFetch=globalThis.fetch,calls={semantic:0,genericModel:0,printers:0,preflight:0,posts:0,gets:0,ops:0,unmocked:0};
   const claimsSeen:ReturnType<typeof verifyShippingCopyTicket>[]=[];
   globalThis.fetch=async(input,init)=>{
     const url=new URL(String(input));
     if(url.origin==='https://api.openai.com'&&url.pathname==='/v1/responses'){
       assert.equal(init?.method,'POST');const body=JSON.parse(String(init.body));
+      if(body.text?.format?.name==='wild_wolf_saved_copy_reference'){
+        referenceCalls++;assert.equal(body.store,false);assert.equal(body.tools,undefined);
+        const supplied=JSON.parse(body.input[0].content[0].text);
+        assert.deepEqual(Object.keys(supplied),['currentQuestion','savedList']);assert.equal(supplied.savedList.entries.length,2);
+        assert.equal(supplied.savedList.providerQueried,false);assert.equal(JSON.stringify(supplied).includes('sessionHash'),false);
+        assert.equal(JSON.stringify(supplied).includes('shippingRoute'),false);assert.equal(JSON.stringify(supplied).includes('requestId'),false);
+        if(options.referenceMode==='outage')return Response.json({error:{code:'synthetic_outage'}},{status:503});
+        if(options.referenceMode==='source-change'){
+          const row=(await db.query<{entity_id:string}>("SELECT entity_id FROM ww_ai_audit WHERE actor_id=$1 AND details->>'answerMode'='saved_copy_work_resume' ORDER BY created_at DESC,id DESC LIMIT 1",[users.a.id])).rows[0];
+          await db.query("UPDATE ww_ai_audit SET details=jsonb_set(details,'{workResume,checkedAt}',to_jsonb($1::text)) WHERE action='employee_assisted' AND entity_id=$2",['2099-01-01T00:00:00.000Z',row.entity_id]);
+        }
+        const entries=supplied.savedList.entries,ordinal=Date.parse(entries[0].requestRecordedAt)<Date.parse(entries[1].requestRecordedAt)?1:2;
+        return Response.json({status:'completed',usage:{input_tokens:23,output_tokens:7},output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({
+          decision:'older',ordinal:options.referenceMode==='invalid'?99:ordinal,supportingText:supplied.currentQuestion.trim()})}]}]});
+      }
       if(body.text?.format?.name==='wild_wolf_current_copy_intent'){
         calls.semantic++;events.push('SEMANTIC');
         assert.equal(body.store,false);assert.equal(body.tools,undefined);
@@ -108,7 +124,7 @@ async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean}={}){
   };
   const request=(changes:Record<string,unknown>={})=>({id:randomUUID(),entityType:'general',entityId:'warehouse',message:EN,language:'en',isTest:false,shippingRoute:{...route},...changes});
   const count=async(table:string,id:string)=>(await db.query<{n:number}>('SELECT count(*)::int AS n FROM '+table+' WHERE '+(table==='ww_ai_audit'?'entity_id':'request_id')+'=$1',[id])).rows[0].n;
-  return {db,calls,events,claimsSeen,call,request,count,setOpsOutage:()=>{failOps=true;},close:async()=>{globalThis.fetch=originalFetch;await db.close();assert.equal(calls.unmocked,0);}};
+  return {db,calls,events,claimsSeen,call,request,count,getReferenceCalls:()=>referenceCalls,setOpsOutage:()=>{failOps=true;},close:async()=>{globalThis.fetch=originalFetch;await db.close();assert.equal(calls.unmocked,0);}};
 }
 test('typed English label and Spanish slip copies use deterministic receipts with committed grants and no final model',async()=>{
   const f=await fixture();
@@ -222,6 +238,54 @@ test('resume selection typed rejects an altered original source association with
   assert.equal(r.body.originalCopyStatus.status,'unavailable');assert.equal(r.body.shippingCopy,undefined);assert.deepEqual(f.calls,before);
   assert.equal(await f.count('ww_ai_shipping_copy_authorizations',question.id),0);
  }finally{await f.close();}
+});
+
+test('natural saved status typed English Spanish resolves one older original with bounded model usage and cached status',async()=>{
+ for(const [message,language] of [['Can you check on the older label from that list?','en'],['¿Puedes revisar la etiqueta anterior de esa lista?','es']]){
+  const f=await fixture();
+  try{
+   const older=f.request();await f.call(older);await f.call(f.request({message:ES}));
+   const resume=f.request({message:'Where did we leave off?'});assert.equal((await f.call(resume)).body.workResume.entries.length,2);
+   const before={...f.calls},question=f.request({message,language}),r=await f.call(question);
+   assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.originalCopyStatus.status,'queued');
+   assert.equal(r.body.originalCopyStatus.originalRequestId,older.id);assert.equal(r.body.originalCopyStatus.resumeRequestId,resume.id);
+   assert.equal(r.body.shippingCopy,undefined);assert.equal(f.calls.gets,before.gets+1);assert.equal(f.getReferenceCalls(),1);
+   for(const key of ['semantic','genericModel','posts','preflight','printers','ops'] as const)assert.equal(f.calls[key],before[key],key);
+   const usage=(await f.db.query<Record<string,unknown>>("SELECT status,usage FROM ww_ai_model_usage WHERE operation='saved_copy_reference' AND entity_id=$1",[question.id])).rows;
+   assert.equal(usage.length,1);assert.equal(usage[0].status,'complete');assert.deepEqual(usage[0].usage,{model:{input_tokens:23,output_tokens:7},accepted:true});
+   assert.equal(await f.count('ww_ai_shipping_copy_authorizations',question.id),0);
+   const calls={...f.calls},again=await f.call(question);assert.deepEqual(again.body.originalCopyStatus,r.body.originalCopyStatus);assert.deepEqual(f.calls,calls);assert.equal(f.getReferenceCalls(),1);
+  }finally{await f.close();}
+ }
+});
+
+test('natural saved status missing ambiguous intervening different session or exhausted budget closes before model and provider',async()=>{
+ for(const mode of ['missing','three','topic','session','source','budget','negative']){
+  const f=await fixture();
+  try{
+   await f.call(f.request());await f.call(f.request({message:ES}));if(mode==='three')await f.call(f.request());
+   if(mode!=='missing')await f.call(f.request({message:'Where did we leave off?'}));
+   if(mode==='topic')await f.call(f.request({message:'How should I organize tomorrow?'}));
+   if(mode==='source')await f.db.query('UPDATE ww_ai_shipping_copy_authorizations SET session_hash=$1 WHERE actor_id=$2',[digest(users.aOtherSession.token),users.a.id]);
+   if(mode==='budget')await f.db.query("INSERT INTO ww_ai_model_usage(actor_id,operation,entity_id) SELECT $1,'synthetic_budget','synthetic' FROM generate_series(1,150)",[users.a.id]);
+   const before={...f.calls},r=await f.call(f.request({message:mode==='negative'?'¿Puedes revisar la etiqueta de esa lista que no sea la anterior?':'Can you check on the older label from that list?'}),mode==='session'?'aOtherSession':'a');
+   assert.equal(r.response.status,200,JSON.stringify(r.body));assert.equal(r.body.originalCopyStatus.status,mode==='source'?'unavailable':'clarification',mode);
+   assert.deepEqual(f.calls,before,mode);assert.equal(f.getReferenceCalls(),0,mode);
+  }finally{await f.close();}
+ }
+});
+
+test('natural saved status invalid model outage and changed list never fall through to copy or generic model',async()=>{
+ for(const mode of ['invalid','outage','source-change'] as const){
+  const f=await fixture({referenceMode:mode});
+  try{
+   await f.call(f.request());await f.call(f.request({message:ES}));await f.call(f.request({message:'Where did we leave off?'}));
+   const before={...f.calls},question=f.request({message:'Can you check on the older label from that list?'}),r=await f.call(question);
+   assert.equal(r.body.originalCopyStatus.status,mode==='source-change'?'unavailable':'clarification',mode);assert.deepEqual(f.calls,before,mode);assert.equal(f.getReferenceCalls(),1);
+   const jobs=(await f.db.query<{status:string}>("SELECT status FROM ww_ai_model_usage WHERE operation='saved_copy_reference' AND entity_id=$1",[question.id])).rows;
+   assert.equal(jobs.length,1);assert.equal(jobs[0].status,mode==='outage'?'failed':'complete');assert.equal(await f.count('ww_ai_shipping_copy_authorizations',question.id),0);
+  }finally{await f.close();}
+ }
 });
 
 test('same request retries reconcile status only and altered route, actor or context cannot redirect it',async()=>{

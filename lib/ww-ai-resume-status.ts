@@ -1,15 +1,18 @@
+import {naturalResumeStatusQuestion,naturalResumeStatusBlocked} from './ww-ai-resume-interpretation';
 import {workResumeQuestion,type ResumeCandidate} from './ww-ai-work-resume';
 import type {OriginalCopyStatusAnswer} from './ww-ai-copy-status-followup';
 
 type Selection={ordinal:1|2|3|null};
+export type ResumeStatusPresentation={listRecordedAt:string;listCheckedAt:string;coverage:'most_recent_three';partial:boolean;hasMore:boolean;providerQueried:false;
+  entries:{ordinal:1|2|3;excerpt:string;requestRecordedAt:string;recordedReceiptStatus:string;receiptRecordedAt:string|null}[]};
 type Row={request_id:unknown;message:unknown;state?:unknown;created_at?:unknown;started_at?:unknown;
   caller_scope:unknown;answer?:unknown;answer_at?:unknown;age_ms?:unknown};
 type Input={actorId:string;sessionHash:string;entityType:string;entityId:string;currentRequestId:string;
   isTest:boolean;language:'en'|'es';deadline:number;selection:Selection;voiceAskedAt?:string};
 type Dependencies={query:(sql:string,args:unknown[])=>Promise<{rows:Row[]}>;
-  authorizeResume:(source:ResumeCandidate)=>Promise<boolean>;
+  authorizeResume:(source:ResumeCandidate)=>Promise<boolean>;authorizeOriginal?:(source:ResumeCandidate)=>Promise<boolean>;
   typed:(body:Record<string,unknown>,deadline:number)=>Promise<Response>;
-  voice:(body:Record<string,unknown>,deadline:number)=>Promise<Response>;now?:()=>number};
+  voice:(body:Record<string,unknown>,deadline:number)=>Promise<Response>;interpret?:(list:ResumeStatusPresentation,deadline:number)=>Promise<1|2|3|null>;now?:()=>number};
 type Answer=OriginalCopyStatusAnswer&{originalCopyStatus:{resumeRequestId?:string;selection?:1|2|3}};
 const object=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v);
 const uuid=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(v);
@@ -74,6 +77,12 @@ function candidate(row:Row,input:Input):ResumeCandidate|null{
     return {requestId:row.request_id,kind:'recorded_voice',message:row.message,scope};
   return null;
 }
+function sourceForEntry(rows:Row[],input:Input,entry:Record<string,unknown>){
+  const source=rows.length===1?candidate(rows[0],input):null;
+  const excerpt=source?source.message.replace(/\s+/g,' ').trim():'';
+  return source&&source.kind===entry.sourceKind&&stamp(rows[0].created_at)===entry.requestCreatedAt&&
+    excerpt.slice(0,180)+(excerpt.length>180?'…':'')===entry.excerpt?source:null;
+}
 function resume(rows:Row[],input:Input){
   const row=rows[0];if(!row||rows[1]&&stamp(row.started_at)===stamp(rows[1].started_at)||row.state!=='complete'||
     !stamp(row.started_at)||!stamp(row.answer_at)||!Number.isFinite(Number(row.age_ms))||Number(row.age_ms)<=0||Number(row.age_ms)>30*60*1000||
@@ -90,12 +99,30 @@ function resume(rows:Row[],input:Input){
       !iso(entry.requestCreatedAt)||typeof entry.excerpt!=='string'||entry.excerpt.length>181)return null;
     seen.add(entry.requestId);
   }
-  return {source,snapshot,startedAt:stamp(row.started_at)!,proof:JSON.stringify(row)};
+  return {source,snapshot,startedAt:stamp(row.started_at)!,answerAt:stamp(row.answer_at)!,proof:JSON.stringify(row)};
 }
 
-export async function readSelectedSavedCopyStatus(input:Input,deps:Dependencies):Promise<Answer>{
+export function readSelectedSavedCopyStatus(input:Input,deps:Dependencies):Promise<Answer>{return readSavedCopyStatus(input,deps);}
+export function readNaturalSavedCopyStatus(input:Omit<Input,'selection'>&{message:string},deps:Dependencies):Promise<Answer>{
+  return readSavedCopyStatus({...input,selection:{ordinal:null},naturalMessage:input.message},deps);
+}
+function presentation(saved:NonNullable<ReturnType<typeof resume>>):ResumeStatusPresentation|null{
+  const entries=saved.snapshot.entries as Record<string,unknown>[];
+  if(entries.length!==2)return null;
+  const result:ResumeStatusPresentation['entries']=[];
+  for(const [i,e] of entries.entries()){
+    if(!['queued','pending','unknown','not_accepted','unverified'].includes(String(e.receiptStatus))||
+      e.receiptRecordedAt!==null&&!iso(e.receiptRecordedAt))return null;
+    result.push({ordinal:(i+1) as 1|2,excerpt:String(e.excerpt),requestRecordedAt:String(e.requestCreatedAt),
+      recordedReceiptStatus:String(e.receiptStatus),receiptRecordedAt:e.receiptRecordedAt as string|null});
+  }
+  if(result[0].requestRecordedAt===result[1].requestRecordedAt)return null;
+  return {listRecordedAt:saved.answerAt,listCheckedAt:String(saved.snapshot.checkedAt),coverage:'most_recent_three',
+    partial:saved.snapshot.status==='partial'||saved.snapshot.someSourcesUnavailable===true,hasMore:saved.snapshot.hasMore===true,providerQueried:false,entries:result};
+}
+async function readSavedCopyStatus(input:Input&{naturalMessage?:string},deps:Dependencies):Promise<Answer>{
   const clock=deps.now||Date.now,es=input.language==='es',hasTime=()=>Number.isFinite(input.deadline)&&input.deadline-clock()>1500;
-  let resumeId:string|undefined,originalId:string|undefined,kind:'typed'|'recorded_voice'|undefined;
+  let ordinal=input.selection.ordinal,resumeId:string|undefined,originalId:string|undefined,kind:'typed'|'recorded_voice'|undefined;
   function answer(status:Answer['originalCopyStatus']['status'],reply?:string):Answer{
     const checkedAt=new Date().toISOString();
     return {reply:reply?reply+(es?'\n\nEstado consultado: ':'\n\nStatus checked: ')+checkedAt+'.':
@@ -104,9 +131,11 @@ export async function readSelectedSavedCopyStatus(input:Input,deps:Dependencies)
         es?'No pude verificar el estado de la solicitud seleccionada. No se volvió a enviar.':'I could not verify the selected original request status. It was not submitted again.',
       originalCopyStatus:{version:1,status,checkedAt,...(resumeId?{resumeRequestId:resumeId}:{}),
         ...(originalId?{originalRequestId:originalId}:{}),...(kind?{sourceKind:kind}:{}),
-        ...(input.selection.ordinal?{selection:input.selection.ordinal}:{}),postagePurchased:false,physicalPrintVerified:false}};
+        ...(ordinal?{selection:ordinal}:{}),postagePurchased:false,physicalPrintVerified:false}};
   }
-  if(!input.selection.ordinal||input.isTest||!input.actorId||!input.entityId||!['general','work_order'].includes(input.entityType)||
+  const natural=input.naturalMessage!==undefined;
+  if(natural&&(!deps.interpret||!deps.authorizeOriginal||!naturalResumeStatusQuestion(input.naturalMessage!)||naturalResumeStatusBlocked(input.naturalMessage!)))return answer('clarification');
+  if(!natural&&!ordinal||input.isTest||!input.actorId||!input.entityId||!['general','work_order'].includes(input.entityType)||
     !uuid(input.currentRequestId)||!/^[a-f0-9]{64}$/.test(input.sessionHash)||input.voiceAskedAt!==undefined&&!iso(input.voiceAskedAt))return answer('clarification');
   try{
     if(!hasTime())return answer('unavailable');
@@ -114,16 +143,39 @@ export async function readSelectedSavedCopyStatus(input:Input,deps:Dependencies)
     const saved=resume((await deps.query(latestQuery,args)).rows,input);
     if(!hasTime())return answer('unavailable');
     if(!saved)return answer('clarification');
-    const entry=saved.snapshot.entries as Record<string,unknown>[],selected=entry[input.selection.ordinal-1];
-    if(!selected)return answer('clarification');
     if(!await deps.authorizeResume(saved.source)||!hasTime())return answer('unavailable');
+    if(natural){
+      const list=presentation(saved);
+      if(!list)return answer('clarification');
+      const contextEntries=saved.snapshot.entries as Record<string,unknown>[],sources:ResumeCandidate[]=[];
+      for(const entry of contextEntries){
+        if(!hasTime())return answer('unavailable');
+        const rows=(await deps.query(originalQuery,[...args.slice(0,5),entry.requestId,saved.startedAt])).rows;
+        const source=sourceForEntry(rows,input,entry);
+        if(!hasTime()||!source||!await deps.authorizeOriginal!(source)||!hasTime())return answer('unavailable');
+        sources.push(source);
+      }
+      const limit=Math.min(input.deadline-10000,clock()+12000);
+      if(limit-clock()<=1500)return answer('clarification');
+      ordinal=await deps.interpret!(list,limit);
+      if(!hasTime())return answer('unavailable');
+      if(typeof ordinal!=='number'||![1,2,3].includes(ordinal))return answer('clarification');
+      const rebound=resume((await deps.query(latestQuery,args)).rows,input);
+      if(!hasTime()||!rebound||rebound.proof!==saved.proof||!await deps.authorizeResume(rebound.source)||!hasTime())return answer('unavailable');
+      for(const [i,entry] of contextEntries.entries()){
+        if(!hasTime())return answer('unavailable');
+        const rows=(await deps.query(originalQuery,[...args.slice(0,5),entry.requestId,saved.startedAt])).rows;
+        const source=sourceForEntry(rows,input,entry);
+        if(!hasTime()||!source||JSON.stringify(source)!==JSON.stringify(sources[i])||!await deps.authorizeOriginal!(source)||!hasTime())return answer('unavailable');
+      }
+    }
+    const entry=saved.snapshot.entries as Record<string,unknown>[],selected=ordinal?entry[ordinal-1]:null;
+    if(!selected)return answer('clarification');
     resumeId=saved.source.requestId;
     const originalArgs=[...args.slice(0,5),selected.requestId,saved.startedAt];
     const rows=(await deps.query(originalQuery,originalArgs)).rows;
-    const original=rows.length===1?candidate(rows[0],input):null;
-    const excerpt=original?original.message.replace(/\s+/g,' ').trim():'';
-    if(!hasTime()||!original||original.kind!==selected.sourceKind||stamp(rows[0].created_at)!==selected.requestCreatedAt||
-      excerpt.slice(0,180)+(excerpt.length>180?'…':'')!==selected.excerpt)return answer('unavailable');
+    const original=sourceForEntry(rows,input,selected);
+    if(!hasTime()||!original)return answer('unavailable');
     originalId=original.requestId;kind=original.kind;
     const base={id:originalId,entityType:input.entityType,entityId:input.entityId,isTest:false,language:input.language};
     const voice=original.scope.voiceSource as Record<string,unknown>|undefined;

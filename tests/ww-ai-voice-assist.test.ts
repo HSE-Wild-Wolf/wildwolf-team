@@ -27,7 +27,7 @@ function preflight(){
     scope:{resend:'unverified',combinedOrders:'unverified',documentBarcode:'unverified'},
     readOnly:true,postagePurchased:false,printQueued:false,physicalPrintVerified:false};
 }
-async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean;voiceReadOnlyTool?:boolean}={}){
+async function fixture(options:{referenceMode?:'outage'|'source-change'|'invalid';lostAck?:boolean;failFinalReply?:boolean;voiceReadOnlyTool?:boolean}={}){
   Object.assign(process.env,{NODE_ENV:'test',SESSION_SECRET:secret,OPENAI_API_KEY:'synthetic-never-live',WW_AI_OPS_READ_KEY:'synthetic-read-only',WW_AI_PROXY_SECRET:'synthetic-proxy-only'});
   const db=new PGlite(),events:string[]=[];
   await db.exec('CREATE TABLE "User"(id text PRIMARY KEY,name text,role text,"preferredLang" text,"pinHash" text,active boolean);CREATE FUNCTION pg_advisory_xact_lock(integer) RETURNS void LANGUAGE SQL AS $$SELECT$$;');
@@ -49,6 +49,7 @@ async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean;voiceRe
   };
   installAiTestPool({query,connect:async()=>({query,release(){}})} as unknown as Pool);
   let asrText=EN,asrCalls=0;
+  let referenceCalls=0;
   const originalFetch=globalThis.fetch,calls={semantic:0,genericModel:0,printers:0,preflight:0,posts:0,gets:0,ops:0,unmocked:0};
   const claimsSeen:ReturnType<typeof verifyShippingCopyTicket>[]=[];
   globalThis.fetch=async(input,init)=>{
@@ -59,6 +60,21 @@ async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean;voiceRe
     }
     if(url.origin==='https://api.openai.com'&&url.pathname==='/v1/responses'){
       assert.equal(init?.method,'POST');const body=JSON.parse(String(init.body));
+      if(body.text?.format?.name==='wild_wolf_saved_copy_reference'){
+        referenceCalls++;assert.equal(body.store,false);assert.equal(body.tools,undefined);
+        const supplied=JSON.parse(body.input[0].content[0].text);
+        assert.deepEqual(Object.keys(supplied),['currentQuestion','savedList']);assert.equal(supplied.savedList.entries.length,2);
+        assert.equal(supplied.savedList.providerQueried,false);assert.equal(JSON.stringify(supplied).includes('sessionHash'),false);
+        assert.equal(JSON.stringify(supplied).includes('shippingRoute'),false);assert.equal(JSON.stringify(supplied).includes('requestId'),false);
+        if(options.referenceMode==='outage')return Response.json({error:{code:'synthetic_outage'}},{status:503});
+        if(options.referenceMode==='source-change'){
+          const row=(await db.query<{entity_id:string}>("SELECT entity_id FROM ww_ai_audit WHERE actor_id=$1 AND details->>'answerMode'='saved_copy_work_resume' ORDER BY created_at DESC,id DESC LIMIT 1",[users.a.id])).rows[0];
+          await db.query("UPDATE ww_ai_audit SET details=jsonb_set(details,'{workResume,checkedAt}',to_jsonb($1::text)) WHERE action='employee_assisted' AND entity_id=$2",['2099-01-01T00:00:00.000Z',row.entity_id]);
+        }
+        const entries=supplied.savedList.entries,ordinal=Date.parse(entries[0].requestRecordedAt)<Date.parse(entries[1].requestRecordedAt)?1:2;
+        return Response.json({status:'completed',usage:{input_tokens:23,output_tokens:7},output:[{type:'message',content:[{type:'output_text',text:JSON.stringify({
+          decision:'older',ordinal:options.referenceMode==='invalid'?99:ordinal,supportingText:supplied.currentQuestion.trim()})}]}]});
+      }
       if(body.text?.format?.name==='wild_wolf_current_copy_intent'){
         calls.semantic++;events.push('SEMANTIC');
         assert.equal(body.store,false);assert.equal(body.tools,undefined);
@@ -115,7 +131,7 @@ async function fixture(options:{lostAck?:boolean;failFinalReply?:boolean;voiceRe
   };
   const request=(changes:Record<string,unknown>={})=>({id:randomUUID(),entityType:'general',entityId:'warehouse',message:EN,language:'en',isTest:false,shippingRoute:{...route},...changes});
   const count=async(table:string,id:string)=>(await db.query<{n:number}>('SELECT count(*)::int AS n FROM '+table+' WHERE '+(table==='ww_ai_audit'?'entity_id':'request_id')+'=$1',[id])).rows[0].n;
-  return {db,calls,events,claimsSeen,call,request,count,getAsrCalls:()=>asrCalls,setAsr:(v:string)=>{asrText=v;},setOpsOutage:()=>{failOps=true;},close:async()=>{globalThis.fetch=originalFetch;await db.close();assert.equal(calls.unmocked,0);}};
+  return {db,calls,events,claimsSeen,call,request,count,getReferenceCalls:()=>referenceCalls,getAsrCalls:()=>asrCalls,setAsr:(v:string)=>{asrText=v;},setOpsOutage:()=>{failOps=true;},close:async()=>{globalThis.fetch=originalFetch;await db.close();assert.equal(calls.unmocked,0);}};
 }
 
 const wav=Buffer.concat([Buffer.from('RIFF'),Buffer.from([40,0,0,0]),Buffer.from('WAVEfmt '),Buffer.alloc(32)]);
@@ -278,6 +294,23 @@ test('resume selection recorded pending intervening turns and a list completed a
    assert.equal(r.body.originalCopyStatus.originalRequestId,undefined);assert.deepEqual(f.calls,before,mode);
   }finally{await f.close();}
  }
+});
+
+test('natural saved status recorded Spanish reads its older voice original and retains distinct ASR through cached recovery',async()=>{
+ const f=await fixture();
+ try{
+  const original=voiceBody(f);await f.call(original,'a','voice-reserve');await uploadVoice(f,original);f.setAsr(EN);await f.call(original,'a','voice-assist');
+  await f.call(f.request());const resume=await recordedStatusQuestion(f,'¿Dónde nos quedamos?','es');assert.equal(resume.body.workResume.entries.length,2);
+  const before={...f.calls},asr=f.getAsrCalls(),raw='  ¿Puedes revisar la etiqueta anterior de esa lista? \n';
+  const r=await recordedStatusQuestion(f,raw,'es');assert.equal(r.body.originalCopyStatus.status,'queued');assert.equal(r.body.originalCopyStatus.originalRequestId,original.id);
+  assert.equal(r.body.originalCopyStatus.sourceKind,'recorded_voice');assert.equal(r.body.originalCopyStatus.resumeRequestId,resume.b.id);
+  assert.equal(r.body.transcript,raw);assert.equal(r.body.shippingCopy,undefined);assert.equal(f.calls.gets,before.gets+1);assert.equal(f.getReferenceCalls(),1);assert.equal(f.getAsrCalls(),asr+1);
+  for(const key of ['semantic','genericModel','posts','preflight','printers','ops'] as const)assert.equal(f.calls[key],before[key],key);
+  assert.equal(await f.count('ww_ai_shipping_copy_authorizations',r.b.id),0);
+  const stored=(await f.db.query<Record<string,unknown>>('SELECT transcript FROM ww_ai_evidence WHERE id=$1',[r.b.evidenceId])).rows[0];assert.equal(stored.transcript,raw);
+  const calls={...f.calls},status=await f.call(r.b,'a','voice-status');assert.deepEqual(status.body.originalCopyStatus,r.body.originalCopyStatus);
+  assert.equal(status.body.transcript,raw);assert.deepEqual(f.calls,calls);assert.equal(f.getReferenceCalls(),1);assert.equal(f.getAsrCalls(),asr+1);
+ }finally{await f.close();}
 });
 
 test('voice test transport retains final server ASR, ignores supplied text, and status/archive paths never execute',async()=>{
