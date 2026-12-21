@@ -1,4 +1,5 @@
-import {operationsBriefQuestion,operationsBriefOrderSnapshotSchema,type OrderSnapshot} from './ww-ai-operations-brief';
+import {createHash} from 'node:crypto';
+import {operationsBriefDateRequest,operationsBriefDateEvidence,operationsBriefOrderSnapshotSchema,type OrderSnapshot} from './ww-ai-operations-brief';
 import type {ResumeCandidate} from './ww-ai-work-resume';
 
 type Kind='cancelled'|'unknown_status'|'includes_cancelled'|'includes_unknown_status'|'fresh';
@@ -66,7 +67,7 @@ const nativeProjection=[
  'FROM recent t LEFT JOIN LATERAL (SELECT a.created_at AS answer_at,a.details->>\'answerMode\' AS answer_mode,',
  "jsonb_build_object('version',a.details->'operationsBrief'->'version','source',a.details->'operationsBrief'->'source','requestId',a.details->'operationsBrief'->'requestId',",
  "'requestedAt',a.details->'operationsBrief'->'requestedAt','checkedAt',a.details->'operationsBrief'->'checkedAt','day',a.details->'operationsBrief'->'day',",
- "'timeZone',a.details->'operationsBrief'->'timeZone','dayAtCompletion',a.details->'operationsBrief'->'dayAtCompletion','dayChangedDuringRead',a.details->'operationsBrief'->'dayChangedDuringRead',",
+ "'timeZone',a.details->'operationsBrief'->'timeZone','dayAtCompletion',a.details->'operationsBrief'->'dayAtCompletion','dayChangedDuringRead',a.details->'operationsBrief'->'dayChangedDuringRead','dateSelection',a.details->'operationsBrief'->'dateSelection',",
  "'status',a.details->'operationsBrief'->'status','coverage',a.details->'operationsBrief'->'coverage','orders',a.details->'operationsBrief'->'orders',",
  "'ordersUnavailableReason',a.details->'operationsBrief'->'ordersUnavailableReason','atomicAcrossSources',a.details->'operationsBrief'->'atomicAcrossSources',",
  "'workerLivenessVerified',a.details->'operationsBrief'->'workerLivenessVerified','physicalPrintVerified',a.details->'operationsBrief'->'physicalPrintVerified','actionsExecuted',a.details->'operationsBrief'->'actionsExecuted') AS snapshot,",
@@ -90,11 +91,11 @@ function nativeSource(row:Record<string,unknown>,input:Input):ResumeCandidate|nu
 }
 function qualify(row:Record<string,unknown>,input:Input){
   const source=nativeSource(row,input);
-  if(!source||row.completed_before_current!==true||!operationsBriefQuestion(source.message)||row.answer_mode!=='operations_brief'||row.usage_status!=='complete'||!object(row.usage)||
+  if(!source||row.completed_before_current!==true||!operationsBriefDateRequest(source.message)||row.answer_mode!=='operations_brief'||row.usage_status!=='complete'||!object(row.usage)||
     row.usage.deterministicOperationsBrief!==true||row.usage.modelCalls!==0||!object(row.snapshot))return null;
   const s=row.snapshot;
   if(s.version!==1||s.source!=='supported_wild_wolf_operations'||s.requestId!==row.request_id||!iso(s.requestedAt)||!iso(s.checkedAt)||s.requestedAt>s.checkedAt||
-    s.timeZone!=='America/New_York'||s.day!==eastern(s.requestedAt)||s.dayAtCompletion!==eastern(s.checkedAt)||s.dayChangedDuringRead!==(s.day!==s.dayAtCompletion)||
+    s.timeZone!=='America/New_York'||s.dayAtCompletion!==eastern(s.checkedAt)||!operationsBriefDateEvidence(source.message,s.requestedAt,stamp(row.started_at)!,s.dateSelection,s.day,s.dayAtCompletion,s.dayChangedDuringRead,source.requestId)||
     !['available','partial'].includes(String(s.status))||s.coverage!=='synced_tiktok_day_and_recent_own_saved_copy_work'||s.ordersUnavailableReason!==null||
     s.atomicAcrossSources!==false||s.workerLivenessVerified!==false||s.physicalPrintVerified!==false||s.actionsExecuted!==false)return null;
   const parsed=operationsBriefOrderSnapshotSchema.safeParse(s.orders);if(!parsed.success)return null;
@@ -118,7 +119,7 @@ function agrees(parent:NonNullable<ReturnType<typeof qualifyFollowup>>,original:
   return parent.originalId===original.source.requestId&&parent.originalKind===original.source.kind&&parent.originalAnswerAt===original.answerAt&&JSON.stringify(parent.orders)===JSON.stringify(original.orders);
 }
 export async function readBriefOrderFollowup(input:Input,deps:Dependencies):Promise<BriefOrderFollowup>{
-  const clock=deps.now||Date.now,kind=briefOrderFollowupQuestion(input.message),es=input.language==='es',hasTime=()=>Number.isFinite(input.deadline)&&input.deadline-clock()>1500;
+  const clock=deps.now||Date.now,kind=briefOrderFollowupQuestion(input.message),es=input.language==='es';
   function answer(status:BriefOrderFollowup['orderBriefFollowup']['status'],reason?:BriefOrderFollowup['orderBriefFollowup']['reason'],value?:NonNullable<ReturnType<typeof qualify>> & {parentId?:string}):BriefOrderFollowup{
     let reply=reason==='fresh_request'?(es?'Para un conteo nuevo o de otra fecha, pide un nuevo resumen de operaciones. No reutilicé un conteo guardado.':'For a fresh count or another date, ask for a new operations brief. I did not reuse a saved count.'):
       es?'No pude verificar un resumen de operaciones inmediatamente anterior en esta conversación. Pide: “Dame mi resumen de operaciones de hoy”.':'I could not verify an immediately preceding operations brief in this conversation. Ask: “Give me my operations brief for today”.';
@@ -135,39 +136,55 @@ export async function readBriefOrderFollowup(input:Input,deps:Dependencies):Prom
   if(kind==='fresh')return answer('clarification','fresh_request');
   if(!kind||!['typed','recorded_voice'].includes(input.sourceKind)||input.isTest||!input.actorId||!input.entityId||!['general','work_order'].includes(input.entityType)||input.entityType==='general'&&input.entityId!=='warehouse'||
     !uuid(input.requestId)||!/^[a-f0-9]{64}$/.test(input.sessionHash)||input.sourceKind==='recorded_voice'&&!iso(input.voiceAskedAt)||input.sourceKind==='typed'&&input.voiceAskedAt!==undefined)return answer('clarification','no_compatible_brief');
+  const result=await qualifiedBrief(input,deps);return result.status==='available'?answer('available',undefined,result.value):answer(result.status,result.reason);
+}
+
+function validCurrent(input:Input){
+  return ['typed','recorded_voice'].includes(input.sourceKind)&&!input.isTest&&!!input.actorId&&!!input.entityId&&['general','work_order'].includes(input.entityType)&&
+    (input.entityType!=='general'||input.entityId==='warehouse')&&uuid(input.requestId)&&/^[a-f0-9]{64}$/.test(input.sessionHash)&&
+    (input.sourceKind==='recorded_voice'?iso(input.voiceAskedAt):input.voiceAskedAt===undefined);
+}
+export async function readOperationsBriefTopic(input:Input,deps:Dependencies){
+  const request=operationsBriefDateRequest(input.message);
+  if(request?.mode!=='continuation'||!validCurrent(input))return {status:'clarification',reason:'no_compatible_brief'} as const;
+  const result=await qualifiedBrief(input,deps);
+  return result.status==='available'?{status:'available' as const,proof:result.proof,topic:{sourceBriefRequestId:result.value.source.requestId,...(result.value.parentId?{sourceFollowupRequestId:result.value.parentId}:{})}}:result;
+}
+async function qualifiedBrief(input:Input,deps:Dependencies){
+  const clock=deps.now||Date.now,hasTime=()=>Number.isFinite(input.deadline)&&input.deadline-clock()>1500;
   const allowed=async()=>{if(!hasTime())return false;const value=await deps.authorizeCurrent();return hasTime()&&value;};
   try{
-    if(!hasTime())return answer('unavailable','budget');if(!await allowed())return answer('unavailable',hasTime()?'source_unavailable':'budget');
+    if(!hasTime())return {status:'unavailable',reason:'budget'} as const;if(!await allowed())return {status:'unavailable',reason:hasTime()?'source_unavailable':'budget'} as const;
     const args=[input.actorId,input.sessionHash,input.entityType,input.entityId,input.requestId,input.voiceAskedAt??null],rows=(await deps.query(query,args)).rows;
-    if(!hasTime())return answer('unavailable','budget');if(!rows.length)return answer('clarification','no_compatible_brief');
+    if(!hasTime())return {status:'unavailable',reason:'budget'} as const;if(!rows.length)return {status:'clarification',reason:'no_compatible_brief'} as const;
     let value: (NonNullable<ReturnType<typeof qualify>> & {parentId?:string})|null=qualify(rows[0],input);
     const parent=value?null:qualifyFollowup(rows[0],input);
-    if(!value&&!parent)return answer('clarification','source_unverified');
+    if(!value&&!parent)return {status:'clarification',reason:'source_unverified'} as const;
     const retainedAllowed=async(source:ResumeCandidate)=>{const ok=await deps.authorizeSource(source);return hasTime()&&ok;};
     let originals:Record<string,unknown>[]|null=null;
     if(parent){
-      if(!await retainedAllowed(parent.source))return answer(hasTime()?'clarification':'unavailable',hasTime()?'source_unverified':'budget');
+      if(!await retainedAllowed(parent.source))return {status:hasTime()?'clarification':'unavailable',reason:hasTime()?'source_unverified':'budget'} as const;
       originals=(await deps.query(originalQuery,[...args,parent.originalId,parent.source.requestId])).rows;
-      if(!hasTime())return answer('unavailable','budget');
+      if(!hasTime())return {status:'unavailable',reason:'budget'} as const;
       const original=originals.length===1?qualify(originals[0],input):null;
-      if(!original||!agrees(parent,original))return answer('clarification','source_unverified');
+      if(!original||!agrees(parent,original))return {status:'clarification',reason:'source_unverified'} as const;
       value={...original,parentId:parent.source.requestId};
     }
-    if(!value)return answer('clarification','source_unverified');
-    if(!await retainedAllowed(value.source))return answer(hasTime()?'clarification':'unavailable',hasTime()?'source_unverified':'budget');
-    const again=(await deps.query(query,args)).rows;if(!hasTime())return answer('unavailable','budget');
-    if(!again.length||JSON.stringify(again)!==JSON.stringify(rows))return answer('clarification','source_unverified');
+    if(!value)return {status:'clarification',reason:'source_unverified'} as const;
+    if(!await retainedAllowed(value.source))return {status:hasTime()?'clarification':'unavailable',reason:hasTime()?'source_unverified':'budget'} as const;
+    const again=(await deps.query(query,args)).rows;if(!hasTime())return {status:'unavailable',reason:'budget'} as const;
+    if(!again.length||JSON.stringify(again)!==JSON.stringify(rows))return {status:'clarification',reason:'source_unverified'} as const;
     if(parent){
       const parentAgain=qualifyFollowup(again[0],input);
-      if(!parentAgain)return answer('clarification','source_unverified');
+      if(!parentAgain)return {status:'clarification',reason:'source_unverified'} as const;
       const rootAgain=(await deps.query(originalQuery,[...args,parent.originalId,parent.source.requestId])).rows;
-      if(!hasTime())return answer('unavailable','budget');
+      if(!hasTime())return {status:'unavailable',reason:'budget'} as const;
       const originalAgain=rootAgain.length===1?qualify(rootAgain[0],input):null;
-      if(!originalAgain||!agrees(parentAgain,originalAgain)||JSON.stringify(rootAgain)!==JSON.stringify(originals))return answer('clarification','source_unverified');
-      if(!await retainedAllowed(parent.source))return answer(hasTime()?'clarification':'unavailable',hasTime()?'source_unverified':'budget');
-    }else if(!qualify(again[0],input))return answer('clarification','source_unverified');
-    if(!await retainedAllowed(value.source))return answer(hasTime()?'clarification':'unavailable',hasTime()?'source_unverified':'budget');
-    if(!await allowed())return answer('unavailable',hasTime()?'source_unavailable':'budget');
-    return answer('available',undefined,value);
-  }catch{return answer('unavailable',hasTime()?'source_unavailable':'budget');}
+      if(!originalAgain||!agrees(parentAgain,originalAgain)||JSON.stringify(rootAgain)!==JSON.stringify(originals))return {status:'clarification',reason:'source_unverified'} as const;
+      if(!await retainedAllowed(parent.source))return {status:hasTime()?'clarification':'unavailable',reason:hasTime()?'source_unverified':'budget'} as const;
+    }else if(!qualify(again[0],input))return {status:'clarification',reason:'source_unverified'} as const;
+    if(!await retainedAllowed(value.source))return {status:hasTime()?'clarification':'unavailable',reason:hasTime()?'source_unverified':'budget'} as const;
+    if(!await allowed())return {status:'unavailable',reason:hasTime()?'source_unavailable':'budget'} as const;
+    return {status:'available',value,proof:createHash('sha256').update(JSON.stringify([rows,originals])).digest('hex')} as const;
+  }catch{return {status:'unavailable',reason:hasTime()?'source_unavailable':'budget'} as const;}
 }

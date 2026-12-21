@@ -18,8 +18,8 @@ import {originalCopyStatusQuestion,readOriginalCopyStatus,type OriginalCopyStatu
 import {workResumeQuestion,readSavedCopyWork,type SavedWorkResume,type ResumeCandidate} from './ww-ai-work-resume';
 import {resumeStatusSelection,readSelectedSavedCopyStatus,readNaturalSavedCopyStatus} from './ww-ai-resume-status';
 import {readStatusFollowups} from './ww-ai-followup-resume';
-import {operationsBriefQuestion,readOperationsBrief} from './ww-ai-operations-brief';
-import {briefOrderFollowupQuestion,readBriefOrderFollowup} from './ww-ai-brief-order-followup';
+import {operationsBriefDateRequest,readOperationsBrief} from './ww-ai-operations-brief';
+import {briefOrderFollowupQuestion,readBriefOrderFollowup,readOperationsBriefTopic} from './ww-ai-brief-order-followup';
 import {recordedStatusKind,recordedStatusAnswerMode,enqueueRecordedStatus} from './ww-ai-recorded-status-worker';
 import {naturalResumeStatusQuestion,proposeOlderSavedCopy} from './ww-ai-resume-interpretation';
 import {readMediaCapacity} from './ww-ai-media-capacity';
@@ -527,11 +527,11 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
       const saved=(await c.query("SELECT details FROM ww_ai_audit WHERE action='assist_caller_bound' AND actor_id=$1 AND entity_id=$2 ORDER BY created_at ASC LIMIT 1",[a.id,b.id])).rows[0]?.details||{mode:'read_only',shippingRoute:null};
       ensure(saved.mode===scope.mode&&(saved.sessionHash??null)===scope.sessionHash&&JSON.stringify(saved.voiceSource?{evidenceId:saved.voiceSource.evidenceId,sourceHash:saved.voiceSource.sourceHash,transcriptHash:saved.voiceSource.transcriptHash,targetOrderId:saved.voiceSource.targetOrderId??null}:null)===JSON.stringify(caller.voiceSource??null)&&JSON.stringify(copyRoute(saved.shippingRoute))===JSON.stringify(route),'caller_conflict','This request belongs to its original read-only or print destination context. Start a new message / Inicia un mensaje nuevo.',409);
       dispatchAuthority=saved.dispatchAuthority===true;
-      if(prior.state==='complete')return {reply:prior.reply,dispatchAuthority};
+      if(prior.state==='complete')return {reply:prior.reply,dispatchAuthority,requestedAt:new Date(prior.created_at).toISOString()};
       ensure(prior.state==='failed'||new Date(prior.updated_at).getTime()<Date.now()-120000,'processing','Your question is already processing / Tu pregunta ya se está procesando.',409);
       await c.query("UPDATE ww_ai_chat_requests SET state='pending',updated_at=now() WHERE id=$1",[b.id]);
     }
-    return {reply:null,dispatchAuthority};
+    return {reply:null,dispatchAuthority,requestedAt:new Date(prior.created_at).toISOString()};
   });
   const deadline=Math.min(Date.now()+45000,caller.deadline??Infinity),language=b.language==='es'?'es':'en';
   let job:string | number | undefined;
@@ -571,15 +571,35 @@ async function assist(a:Actor,b:Record<string,unknown>,caller:CopyCaller={allowS
       const saved=(await pool().query("SELECT details FROM ww_ai_audit WHERE action='employee_assisted' AND entity_id=$1 AND actor_id=$2 AND details->>'entityType'=$3 AND details->>'entityId'=$4 ORDER BY created_at DESC LIMIT 1",[b.id,a.id,type,id])).rows[0]?.details;
       return json({reply:claimed.reply,inventoryPosted:false,shippingPreflights:Array.isArray(saved?.shippingPreflights)?saved.shippingPreflights:[],...(saved?.shippingCopy?{shippingCopy:saved.shippingCopy}:{}),...(saved?.voiceCopyPreview?{voiceCopyPreview:saved.voiceCopyPreview}:{}),...(saved?.originalCopyStatus?{originalCopyStatus:saved.originalCopyStatus}:{}),...(saved?.workResume?{workResume:saved.workResume}:{}),...(saved?.operationsBrief?{operationsBrief:saved.operationsBrief}:{}),...(saved?.orderBriefFollowup?{orderBriefFollowup:saved.orderBriefFollowup}:{})});
     }
-    if(caller.readSavedWork&&caller.authorizeBrief&&operationsBriefQuestion(message)){
+    const briefDate=operationsBriefDateRequest(message);
+    if(caller.readSavedWork&&caller.authorizeBrief&&briefDate){
       await entity(type,id);
-      job=await reserveModelJob(a,'assist',String(b.id));
-      const result=await readOperationsBrief({requestId:String(b.id),actorId:a.id,sessionHash:caller.sessionHash,entityType:type,entityId:id,isTest,language,deadline},{
-        authorize:caller.authorizeBrief,readOrders:snapshot=>customerOrderContext('How many TikTok orders today?',snapshot),readSavedWork:caller.readSavedWork
+      let requestedAt=claimed.requestedAt;
+      if(voice){
+        const anchors=await pool().query("SELECT r.created_at FROM ww_ai_audit r WHERE r.action='voice_request_reserved' AND r.actor_id=$1 AND r.entity_id=$2 AND r.details->>'sessionHash'=$3 AND r.details->>'entityType'=$4 AND r.details->>'entityId'=$5 AND r.details->>'createdAt'=$6 AND r.details->>'isTest'=$7 ORDER BY r.id ASC LIMIT 2",[a.id,String(b.id),caller.sessionHash,type,id,caller.voiceAskedAt,isTest?'true':'false']);
+        ensure(anchors.rows.length===1,'voice_source','The original recorded request time could not be verified.',409);
+        requestedAt=new Date(anchors.rows[0].created_at).toISOString();
+      }
+      const nativeInput={requestId:String(b.id),actorId:a.id,sessionHash:caller.sessionHash,entityType:type,entityId:id,isTest,
+        sourceKind:voice?'recorded_voice' as const:'typed' as const,message,voiceAskedAt:caller.voiceAskedAt,language:language as 'en'|'es',deadline};
+      const topicDependencies={query:(sql:string,args:unknown[])=>pool().query(sql,args),authorizeCurrent:caller.authorizeBrief,authorizeSource:caller.authorizeRetained!};
+      const topic=briefDate.mode==='continuation'&&caller.authorizeRetained?await readOperationsBriefTopic(nativeInput,topicDependencies):null;
+      const validTopic=briefDate.mode==='explicit'||topic?.status==='available';
+      if(validTopic)job=await reserveModelJob(a,'assist',String(b.id));
+      const authorize=async()=>{
+        if(!await caller.authorizeBrief!())return false;
+        if(briefDate.mode==='explicit')return true;
+        if(topic?.status!=='available'||!caller.authorizeRetained)return false;
+        const again=await readOperationsBriefTopic(nativeInput,topicDependencies);
+        return again.status==='available'&&again.proof===topic.proof;
+      };
+      const result=await readOperationsBrief({requestId:String(b.id),actorId:a.id,sessionHash:caller.sessionHash,entityType:type,entityId:id,isTest,language,deadline,
+        requestedAt,dateRequest:briefDate,...(topic?.status==='available'?{topic:topic.topic}:{})},{
+        authorize,readOrders:snapshot=>customerOrderContext('How many TikTok orders today?',snapshot),readSavedWork:caller.readSavedWork
       });
       await transaction(async c=>{
         await c.query("UPDATE ww_ai_chat_requests SET reply=$2,state='complete',updated_at=now() WHERE id=$1",[b.id,result.reply]);
-        await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({deterministicOperationsBrief:true,modelCalls:0})]);
+        if(job)await c.query("UPDATE ww_ai_model_usage SET status='complete',usage=$2,completed_at=now() WHERE id=$1",[job,JSON.stringify({deterministicOperationsBrief:true,modelCalls:0})]);
         await audit(c,a,'employee_assisted',String(b.id),{entityType:type,entityId:id,inventoryPosted:false,shippingPreflights:[],operationsBrief:result.operationsBrief,answerMode:'operations_brief'});
       });
       return json({...result,inventoryPosted:false,shippingPreflights:[]});

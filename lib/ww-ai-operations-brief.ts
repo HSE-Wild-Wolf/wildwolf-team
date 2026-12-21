@@ -22,11 +22,14 @@ const orders=z.object({available:z.literal(true),source:z.literal('Wild Wolf syn
 export const operationsBriefOrderSnapshotSchema=orders.strict();
 export type OrderSnapshot=z.infer<typeof orders>;
 type SavedSnapshot=z.infer<typeof saved>;
-type Input={requestId:string;actorId:string;sessionHash:string;entityType:string;entityId:string;isTest:boolean;language:'en'|'es';deadline:number};
+type Input={requestedAt?:string;dateRequest?:OperationsBriefDateRequest;topic?:BriefTopicReference;requestId:string;actorId:string;sessionHash:string;entityType:string;entityId:string;isTest:boolean;language:'en'|'es';deadline:number};
 type Dependencies={authorize:()=>Promise<boolean>;readOrders:(daySnapshot:Date)=>Promise<unknown>;readSavedWork:(deadline:number)=>Promise<unknown>;now?:()=>number};
-type Reason='unavailable'|'budget'|'authority';
+type Reason='unavailable'|'budget'|'authority'|'topic';
+export type BriefTopicReference={sourceBriefRequestId:string;sourceFollowupRequestId?:string};
+export type OperationsBriefDateRequest={relativeDay:'today'|'yesterday';mode:'explicit'|'continuation'};
+const dateSelectionSchema=z.object({relativeDay:z.literal('yesterday'),referenceDay:z.string().regex(/^20\d{2}-\d{2}-\d{2}$/),mode:z.enum(['explicit','continuation']),topic:z.object({sourceBriefRequestId:uuid,sourceFollowupRequestId:uuid.optional()}).strict().optional()}).strict();
 export type OperationsBrief={reply:string;operationsBrief:{version:1;source:'supported_wild_wolf_operations';requestId:string;requestedAt:string;checkedAt:string;
-  day:string;timeZone:'America/New_York';dayAtCompletion:string;dayChangedDuringRead:boolean;status:'available'|'partial'|'unavailable';
+  dateSelection?:z.infer<typeof dateSelectionSchema>;day:string;timeZone:'America/New_York';dayAtCompletion:string;dayChangedDuringRead:boolean;status:'available'|'partial'|'unavailable'|'clarification';
   coverage:'synced_tiktok_day_and_recent_own_saved_copy_work';orders:OrderSnapshot|null;ordersUnavailableReason:Reason|null;savedWork:SavedSnapshot|null;
   savedWorkUnavailableReason:Reason|null;atomicAcrossSources:false;workerLivenessVerified:false;physicalPrintVerified:false;actionsExecuted:false}};
 const day=(at:number)=>new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date(at));
@@ -39,14 +42,41 @@ export function operationsBriefQuestion(message:string):boolean{
     /^(?:(?:dame|muestrame) (?:mi|el|un) resumen de operaciones(?: de hoy)?|(?:mi )?resumen de operaciones de hoy)$/.test(value);
 }
 
+function normalizedQuestion(message:string):string|null{
+  if(typeof message!=='string')return null;const raw=message.trim();if(raw.length>240||/[\x00-\x1f\x7f]/.test(raw))return null;
+  return raw.normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().replace(/[\u2019]/g,"'").replace(/^[¿?\s]+/,'').replace(/[?!.]+$/,'').trim().replace(/\s+/g,' ');
+}
+export function operationsBriefDateRequest(message:string):OperationsBriefDateRequest|null{
+  if(operationsBriefQuestion(message))return {relativeDay:'today',mode:'explicit'};
+  const text=normalizedQuestion(message);if(!text)return null;
+  if(/^(?:(?:give me|show me) (?:my |the |an? )?operations brief for yesterday|(?:give me|show me|what is) yesterday's (?:daily )?operations brief|(?:my |daily )?operations brief for yesterday|(?:dame|muestrame) (?:mi|el|un) resumen de operaciones de ayer|(?:mi )?resumen de operaciones de ayer)$/.test(text))return {relativeDay:'yesterday',mode:'explicit'};
+  return /^(?:what about yesterday|and yesterday|y ayer)$/.test(text)?{relativeDay:'yesterday',mode:'continuation'}:null;
+}
+export function operationsBriefDate(requestedAt:string,relativeDay:'today'|'yesterday'):string|null{
+  if(!iso.safeParse(requestedAt).success)return null;const reference=day(Date.parse(requestedAt));
+  if(relativeDay==='today')return reference;
+  const calendar=new Date(reference+'T12:00:00.000Z');calendar.setUTCDate(calendar.getUTCDate()-1);const target=calendar.toISOString().slice(0,10);
+  return /^20\d{2}-\d{2}-\d{2}$/.test(target)?target:null;
+}
+// New dated roots must agree with their actual native question and native start.
+// Legacy today roots retain their existing header policy; topic IDs are history,
+// never recursively traversed or converted into copy/action authority.
+export function operationsBriefDateEvidence(message:string,requestedAt:string,nativeStartedAt:string,selection:unknown,actualDay:unknown,completionDay:unknown,changed:unknown,requestId?:string):boolean{
+  const request=operationsBriefDateRequest(message);if(!request||!iso.safeParse(requestedAt).success)return false;
+  if(request.relativeDay==='today')return selection==null&&actualDay===operationsBriefDate(requestedAt,'today')&&changed===(actualDay!==completionDay);
+  const parsed=dateSelectionSchema.safeParse(selection);if(!parsed.success)return false;const value=parsed.data;
+  return requestedAt===nativeStartedAt&&value.mode===request.mode&&value.referenceDay===day(Date.parse(requestedAt))&&actualDay===operationsBriefDate(requestedAt,'yesterday')&&
+    changed===(value.referenceDay!==completionDay)&&(value.mode==='explicit'?!value.topic:!!value.topic&&value.topic.sourceBriefRequestId!==requestId&&value.topic.sourceFollowupRequestId!==requestId&&value.topic.sourceBriefRequestId!==value.topic.sourceFollowupRequestId);
+}
+
 export async function readOperationsBrief(input:Input,deps:Dependencies):Promise<OperationsBrief>{
-  const clock=deps.now||Date.now,started=clock(),date=day(started),es=input.language==='es',hasTime=()=>Number.isFinite(input.deadline)&&input.deadline-clock()>1500;
+  const clock=deps.now||Date.now,started=clock(),request=input.dateRequest??{relativeDay:'today' as const,mode:'explicit' as const},requestedAt=input.requestedAt??new Date(started).toISOString(),referenceDay=iso.safeParse(requestedAt).success?day(Date.parse(requestedAt)):null,date=operationsBriefDate(requestedAt,request.relativeDay),es=input.language==='es',hasTime=()=>Number.isFinite(input.deadline)&&input.deadline-clock()>1500;
   let order:OrderSnapshot|null=null,work:SavedSnapshot|null=null,orderReason:Reason|null='unavailable',workReason:Reason|null='unavailable';
   const permitted=async()=>{try{if(!hasTime())return false;const allowed=await deps.authorize();return hasTime()&&allowed;}catch{return false;}};
   function answer():OperationsBrief{
-    const checked=clock(),dateNow=day(checked),changed=date!==dateNow,workUsable=!!work&&[work.status,work.statusFollowups.status].some(v=>v!=='unavailable');
+    const checked=clock(),dateNow=day(checked),changed=referenceDay!==dateNow,workUsable=!!work&&[work.status,work.statusFollowups.status].some(v=>v!=='unavailable');
     const complete=!!order&&!!work&&[work.status,work.statusFollowups.status].every(v=>v==='available'||v==='empty');
-    const status=complete?'available':order||workUsable?'partial':'unavailable';
+    const status=workReason==='topic'?'clarification':complete?'available':order||workUsable?'partial':'unavailable';
     let reply=(es?'Resumen de operaciones para ':'Operations brief for ')+date+' (America/New_York).\n';
     if(order){const n=order.counts;
       reply+=(es?'Pedidos de clientes de TikTok creados ese día: ':'TikTok customer orders created that day: ')+n.allOrders+
@@ -55,6 +85,7 @@ export async function readOperationsBrief(input:Input,deps:Dependencies):Promise
         (es?' sin estado. El total incluye los cancelados y sin estado; son pedidos, no unidades. Fuente: ':' without a status. The total includes cancelled and unknown-status orders; these are orders, not units. Source: ')+order.source+
         (es?'. Consultada: ':'. Checked: ')+order.sourceQueriedAt+(es?'. No está verificada la cobertura actual de TikTok.':'. Current marketplace sync completeness is unverified.');
     }else reply+=es?'Total de pedidos: no disponible; no hay un conteo verificado. Esto no significa cero.':'Order total: unavailable; there is no verified count. This does not mean zero.';
+    if(workReason==='topic')reply+=es?'\nNo pude verificar un resumen de operaciones inmediatamente anterior. Pide: “Dame mi resumen de operaciones de ayer”.':'\nI could not verify an immediately preceding operations topic. Ask: “Give me my operations brief for yesterday”.';
     const labels:Record<string,string>=es?{queued:'en cola',pending:'pendiente',unknown:'desconocido',not_accepted:'no aceptada',unverified:'sin resultado verificado',clarification:'necesita aclaración',unavailable:'no disponible',complete:'completada',failed:'fallida',started:'iniciado',not_recorded:'sin registro'}:{};
     const label=(value:string)=>labels[value]||value;
     reply+=es?'\nCopias guardadas en este contexto (hasta tres):':'\nSaved copies in this context (up to three):';
@@ -75,16 +106,17 @@ export async function readOperationsBrief(input:Input,deps:Dependencies):Promise
       (questions.status==='partial'||questions.someSourcesUnavailable?(es?' Algunas fuentes no se pudieron verificar.':' Some sources could not be verified.'):'');
     if(changed)reply+=es?'\nCambió el día durante la consulta; el conteo corresponde al '+date+', no al nuevo día.':'\nThe day changed during this read; the count is for '+date+', not the new day.';
     reply+=es?'\nCubre pedidos sincronizados de TikTok y registros guardados de este contexto. Los registros guardados son históricos; no cuentan trabajo completado hoy. No se consultó de nuevo la cola original. La actividad actual y la impresión física no están verificadas.':'\nCovers synced TikTok orders and saved records in this context. Saved records are historical; they are not a count of work completed today. The original queue was not queried again. Current worker activity and physical printing are unverified.';
-    return {reply,operationsBrief:{version:1,source:'supported_wild_wolf_operations',requestId:input.requestId,requestedAt:new Date(started).toISOString(),checkedAt:new Date(checked).toISOString(),
-      day:date,timeZone:'America/New_York',dayAtCompletion:dateNow,dayChangedDuringRead:changed,status,coverage:'synced_tiktok_day_and_recent_own_saved_copy_work',orders:order,ordersUnavailableReason:orderReason,
+    return {reply,operationsBrief:{version:1,source:'supported_wild_wolf_operations',requestId:input.requestId,requestedAt,checkedAt:new Date(checked).toISOString(),
+      ...(request.relativeDay==='yesterday'&&referenceDay?{dateSelection:{relativeDay:'yesterday' as const,referenceDay,mode:request.mode,...(input.topic?{topic:input.topic}:{})}}:{}),day:date??'',timeZone:'America/New_York',dayAtCompletion:dateNow,dayChangedDuringRead:changed,status,coverage:'synced_tiktok_day_and_recent_own_saved_copy_work',orders:order,ordersUnavailableReason:orderReason,
       savedWork:work,savedWorkUnavailableReason:workReason,atomicAcrossSources:false,workerLivenessVerified:false,physicalPrintVerified:false,actionsExecuted:false}};
   }
-  if(input.isTest||!input.actorId||!input.entityId||!['general','work_order'].includes(input.entityType)||!uuid.safeParse(input.requestId).success||!/^[a-f0-9]{64}$/.test(input.sessionHash))return answer();
+  if(!date||!referenceDay||!iso.safeParse(requestedAt).success||Date.parse(requestedAt)>started||input.isTest||!input.actorId||!input.entityId||!['general','work_order'].includes(input.entityType)||!uuid.safeParse(input.requestId).success||!/^[a-f0-9]{64}$/.test(input.sessionHash))return answer();
+  if(request.mode==='continuation'&&!input.topic){orderReason=workReason='topic';return answer();}
   if(!await permitted()){orderReason=workReason=hasTime()?'authority':'budget';return answer();}
   // The established order port has a ten-second maximum. Do not start it when
   // the original request budget cannot accommodate that supported maximum.
   if(input.deadline-clock()>11500){
-    try{const result=orders.safeParse(await deps.readOrders(new Date(started)));
+    try{const result=orders.safeParse(await deps.readOrders(request.relativeDay==='today'?new Date(requestedAt):new Date(date+'T17:00:00.000Z')));
       if(hasTime()&&result.success&&result.data.date===date&&result.data.counts.allOrders===result.data.counts.notCancelledOrders+result.data.counts.cancelledOrders+result.data.counts.unknownStatusOrders){order=result.data;orderReason=null;}
     }catch{/* Other qualified sections can still be useful. */}
   }else orderReason='budget';
