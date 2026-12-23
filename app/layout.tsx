@@ -15,7 +15,7 @@ const ptMono = PT_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Wild Wolf Warehouse",
+  title: "Wild Wolf Teams",
   description: "Daily briefs, inventory alerts, and end-of-day reports for the production floor.",
   manifest: "/manifest.webmanifest",
   appleWebApp: {

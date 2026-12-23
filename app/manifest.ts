@@ -2,7 +2,7 @@ import type { MetadataRoute } from "next";
 
 export default function manifest(): MetadataRoute.Manifest {
   return {
-    name: "Wild Wolf Warehouse",
+    name: "Wild Wolf Teams",
     short_name: "Wild Wolf",
     description: "Daily briefs, inventory alerts, and end-of-day reports for the production floor.",
     start_url: "/",

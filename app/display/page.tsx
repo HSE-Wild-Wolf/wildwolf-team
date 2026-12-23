@@ -33,7 +33,7 @@ export default async function DisplayPage() {
 
       <header className="flex items-center justify-between mb-10">
         <h1 className="text-3xl font-display font-bold uppercase tracking-wide">
-          Wild <span className="text-orange-200">Wolf</span> Warehouse
+          Wild <span className="text-orange-200">Wolf</span> Teams
         </h1>
         <p className="text-xl text-white/60">
           {new Intl.DateTimeFormat("en-US", {

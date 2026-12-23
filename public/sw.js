@@ -3,10 +3,10 @@ self.addEventListener("push", (event) => {
   try {
     data = event.data ? event.data.json() : {};
   } catch {
-    data = { title: "Wild Wolf Warehouse", body: event.data ? event.data.text() : "" };
+    data = { title: "Wild Wolf Teams", body: event.data ? event.data.text() : "" };
   }
 
-  const title = data.title || "Wild Wolf Warehouse";
+  const title = data.title || "Wild Wolf Teams";
   const options = {
     body: data.body || "",
     icon: "/icons/icon-192.png",

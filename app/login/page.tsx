@@ -27,7 +27,7 @@ export default async function LoginPage({searchParams}:{searchParams:Promise<{ne
         <div className="text-center mb-8">
           <Image src="/brand/wolf-icon-navy.png" alt="" width={56} height={56} className="mx-auto mb-3" />
           <h1 className="text-2xl font-bold text-black tracking-tight">
-            Wild <span className="text-orange-600">Wolf</span> Warehouse
+            Wild <span className="text-orange-600">Wolf</span> Teams
           </h1>
           <p className="text-neutral-400 mt-1">
             Select your name to continue. No PIN or verification code.
