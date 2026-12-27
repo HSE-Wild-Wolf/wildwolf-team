@@ -153,6 +153,7 @@ const MISC_COPY = {
 } as const;
 
 const WILDWOLF_OPS_URL = "https://wildwolf-ops.vercel.app";
+const WILDWOLF_AI_URL = "https://ww-pack-check.vercel.app/ai/?from=team";
 
 export default async function AppShell({ children }: { children: React.ReactNode }) {
   const user = await getCurrentUser();
@@ -298,6 +299,22 @@ export default async function AppShell({ children }: { children: React.ReactNode
 
       <div className="flex-1 flex flex-col min-w-0">
         <InstallPrompt />
+        <div className="w-full max-w-5xl mx-auto px-4 pt-4">
+          <a
+            href={WILDWOLF_AI_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex flex-col gap-1 rounded-xl border border-orange-300 bg-orange-50 px-4 py-3 text-sky-950 hover:bg-orange-100 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-orange-600"
+          >
+            <span className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-semibold">
+              <span>🐺 Wild Wolf AI</span>
+              <span>Ask me · Pregúntame ↗</span>
+            </span>
+            <span className="text-sm">Talk or type in English or Spanish.</span>
+            <span className="text-sm" lang="es">Habla o escribe en inglés o español.</span>
+            <span className="text-xs text-sky-800">Opens in another tab · Se abre en otra pestaña</span>
+          </a>
+        </div>
         <main className="flex-1 w-full max-w-5xl mx-auto px-4 py-6 pb-24 sm:pb-6">{children}</main>
       </div>
 
