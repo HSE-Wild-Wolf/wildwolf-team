@@ -4,6 +4,7 @@ import { getCurrentUser, MANAGER_ROLES } from "@/lib/auth";
 import { logoutAction } from "@/lib/actions/auth";
 import InstallPrompt from "@/components/install-prompt";
 import NotificationOptIn from "@/components/notification-opt-in";
+import RefreshButton from "@/components/refresh-button";
 import LanguagePreference from "@/components/language-preference";
 
 type IconProps = { className?: string };
@@ -148,6 +149,7 @@ const MISC_COPY = {
   team: { EN: "Team", ES: "Equipo" },
   timeOff: { EN: "Time Off", ES: "Tiempo Libre" },
   ops: { EN: "Production (Ops)", ES: "Producción (Ops)" },
+  refresh: { EN: "Refresh", ES: "Actualizar" },
   signIn: { EN: "Sign in", ES: "Iniciar sesión" },
   signOut: { EN: "Sign out", ES: "Cerrar sesión" },
 } as const;
@@ -213,6 +215,10 @@ export default async function AppShell({ children }: { children: React.ReactNode
         </nav>
 
         <div className="p-3 border-t border-white/10 shrink-0 space-y-3">
+          <RefreshButton
+            label={MISC_COPY.refresh[lang]}
+            className="w-full text-sm px-3 py-2 rounded-md border border-white/20 text-white font-semibold hover:bg-white/10 transition-colors"
+          />
           {user ? (
             <>
               <div className="flex items-center justify-between px-1">
@@ -250,6 +256,10 @@ export default async function AppShell({ children }: { children: React.ReactNode
             <span className="font-display text-white uppercase tracking-wide">Wild Wolf</span>
           </Link>
           <div className="flex items-center gap-2 shrink-0">
+            <RefreshButton
+              label={MISC_COPY.refresh[lang]}
+              className="text-xs px-2.5 py-1.5 rounded-md border border-white/20 text-white font-semibold whitespace-nowrap"
+            />
             <a
               href={WILDWOLF_OPS_URL}
               target="_blank"
