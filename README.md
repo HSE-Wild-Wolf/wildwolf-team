@@ -16,14 +16,12 @@ A lightweight internal app for the production floor: a daily brief for the team,
 - **Tasks** — managers/admins assign a task to one person (or everyone), which sends a real push notification to their phone. Employees see their open tasks on the dashboard and mark them done; managers/admins can also complete or reopen any task from **Tasks**.
 - **Announcements** — a quick "post" box for managers/admins to broadcast something to everyone right now (a truck arriving, a shift change, anything time-sensitive). Pushes to every signed-up phone instantly and shows on the warehouse TV display.
 - **Warehouse display (`/display`)** — a public, no-login, auto-refreshing screen meant to run on a monitor around the warehouse: recent announcements, the latest brief, and critical inventory in one glance. Refreshes itself every 30 seconds.
-- **Team management (admin only)** — Add people, set roles (Employee / Manager / Admin), assign/reset PINs, rename profiles, deactivate accounts.
+- **Team management (admin only)** — Add people, set roles (Employee / Manager / Admin), rename profiles, deactivate accounts.
 - **Installable on phones** — the app is a Progressive Web App: anyone can add it to their home screen (Android shows a native "Install" prompt; iOS shows instructions for Share → Add to Home Screen) and it opens full-screen like a native app, with its own icon.
 
 ## Sign-in
 
-The app itself is open — anyone with the link can browse the dashboard, briefs, inventory alerts, and end-of-day reports without signing in. Posting anything (a brief, an inventory alert, an end-of-day report) or managing the team requires signing in with a name + 4-digit PIN, so every report is attributed to a real person. Set up who can sign in (and their PIN) from **Team**, visible once an admin is signed in; deactivating someone revokes their sign-in access (browsing stays open regardless).
-
-The very first time the app is used — before any PIN exists anywhere — it auto-signs you in as an admin so you can reach Team and set up your own name + PIN. That bootstrap path closes itself the moment any PIN is set.
+The app itself is open — anyone with the link can browse the dashboard, briefs, inventory alerts, and end-of-day reports without signing in. Posting anything (a brief, an inventory alert, an end-of-day report) or managing the team requires selecting your name (no PIN, password or code), so every report is attributed to a real person. Set up who can sign in from **Team**, visible once an admin is signed in; deactivating someone revokes their sign-in access (browsing stays open regardless).
 
 ## Getting started (local)
 
@@ -41,21 +39,21 @@ Open http://localhost:3000.
 
 ### Starter accounts (from `npm run db:seed`)
 
-| Name | Role | PIN |
-| --- | --- | --- |
-| Alec Townsend | Admin | 1299 |
-| Desire | Manager | 1111 |
-| Susy | Manager | 2222 |
-| Cynthia | Manager | 3333 |
-| Chris | Admin | 4444 |
-| Keiclyn | Employee | 5555 |
+| Name | Role |
+| --- | --- |
+| Alec Townsend | Admin |
+| Desire | Manager |
+| Susy | Manager |
+| Cynthia | Manager |
+| Chris | Admin |
+| Keiclyn | Employee |
 
-These match the real team — **change PINs you don't recognize from Team**, and add/rename/deactivate anyone as needed.
+Add, rename or deactivate anyone from **Team** as needed.
 
 Roles (browsing is open to everyone regardless of role or sign-in status):
 - **Employee** — can sign in to submit low-inventory alerts and end-of-day reports.
 - **Manager** — everything an Employee can do, plus posting daily briefs and marking inventory alerts as restocked.
-- **Admin** — everything a Manager can do, plus managing the team (add people, change roles, assign/reset PINs, rename profiles, deactivate accounts).
+- **Admin** — everything a Manager can do, plus managing the team (add people, change roles, rename profiles, deactivate accounts).
 
 ## Deploying to Vercel
 
@@ -66,7 +64,7 @@ The database is Postgres (Vercel's serverless functions don't have a persistent 
 3. **Add `SESSION_SECRET`.** Settings → Environment Variables → add `SESSION_SECRET` with a long random string (e.g. run `openssl rand -base64 32` locally and paste the output). This signs the login session cookie — use a different value than your local `.env`.
 4. **Add push notification keys (optional but recommended).** Run `node -e "console.log(require('web-push').generateVAPIDKeys())"` locally and add the three vars from the [Push notifications](#push-notifications) section below. Skip this and the app still works — task/announcement pushes just won't send.
 5. **Import the repo.** New Project → import this GitHub repo → deploy. Vercel auto-detects Next.js; no build command overrides needed.
-6. **Set up sign-in.** You don't need to run anything for this — the first visit to the deployed app auto-signs you in as an admin (since no PIN exists yet anywhere) so you can go to **Team** and set your real name + PIN, then add the rest of the team. (You can still run `DATABASE_URL="<the same pooled connection string>" npm run db:seed` from your machine instead if you'd rather seed the accounts listed above in one shot.)
+6. **Set up sign-in.** A new, empty database has no profiles to select, so seed them once from your machine: `DATABASE_URL="<the same pooled connection string>" npm run db:seed`. After that, manage people from **Team**.
 
 Every future `git push` to this branch redeploys automatically and re-applies any new Prisma migrations.
 
