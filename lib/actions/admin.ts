@@ -1,12 +1,9 @@
 "use server";
 
 import { revalidatePath } from "next/cache";
-import bcrypt from "bcryptjs";
 import { z } from "zod";
 import { db } from "@/lib/db";
 import { requireRole } from "@/lib/auth";
-
-const pinSchema = z.string().trim().regex(/^\d{4}$/, "PIN must be exactly 4 digits");
 
 const createUserSchema = z.object({
   name: z.string().trim().min(1, "Name is required").max(100),
@@ -51,22 +48,6 @@ export async function renameUserAction(userId: string, name: string): Promise<Ad
   revalidatePath("/admin/users");
   revalidatePath("/");
   return { success: "Name updated." };
-}
-
-export async function resetPinAction(userId: string, newPin: string): Promise<AdminFormState> {
-  await requireRole(["ADMIN"]);
-
-  const parsed = pinSchema.safeParse(newPin);
-  if (!parsed.success) {
-    return { error: parsed.error.issues[0]?.message ?? "Invalid PIN." };
-  }
-
-  const pinHash = await bcrypt.hash(parsed.data, 10);
-  await db.user.update({ where: { id: userId }, data: { pinHash } });
-
-  revalidatePath("/admin/users");
-  revalidatePath("/login");
-  return { success: "PIN updated." };
 }
 
 export async function setUserActiveAction(userId: string, active: boolean) {

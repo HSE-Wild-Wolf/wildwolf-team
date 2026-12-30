@@ -2,9 +2,8 @@
 
 The shared backend is `/api/wild-wolf-ai` in the existing Warehouse/Team
 application. The Ops interface calls it through the same-origin `/api/ai`
-transport. It uses existing Warehouse employees and PIN hashes, rechecking
-active status and role on every request. Profiles without a PIN cannot use
-private evidence. Existing Warehouse browsing and login are unchanged.
+transport. It uses existing Warehouse employees, selected by name with no PIN,
+rechecking active status and role on every request. Existing Warehouse browsing and login are unchanged.
 
 Original media and immutable context snapshots are stored in additive
 `ww_ai_*` tables in the existing private company Postgres database. No new
