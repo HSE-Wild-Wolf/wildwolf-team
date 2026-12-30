@@ -3,7 +3,6 @@
 import { useState, useTransition } from "react";
 import {
   renameUserAction,
-  resetPinAction,
   setUserActiveAction,
   setUserDepartmentAction,
   setUserRoleAction,
@@ -158,69 +157,6 @@ export function NameEditor({ userId, name }: { userId: string; name: string }) {
         Cancel
       </button>
       {error && <span className="text-xs text-red-400">{error}</span>}
-    </div>
-  );
-}
-
-export function ResetPinControl({ userId, hasPin }: { userId: string; hasPin: boolean }) {
-  const [open, setOpen] = useState(false);
-  const [pin, setPin] = useState("");
-  const [message, setMessage] = useState<string | null>(null);
-  const [pending, startTransition] = useTransition();
-
-  if (!open) {
-    return (
-      <button
-        type="button"
-        onClick={() => setOpen(true)}
-        className={`text-sm font-medium ${
-          hasPin ? "text-orange-400 hover:text-orange-300" : "text-amber-400 hover:text-amber-300"
-        }`}
-      >
-        {hasPin ? "Reset PIN" : "Set PIN"}
-      </button>
-    );
-  }
-
-  return (
-    <div className="flex items-center gap-2">
-      <input
-        type="text"
-        inputMode="numeric"
-        maxLength={4}
-        value={pin}
-        onChange={(e) => setPin(e.target.value.replace(/\D/g, ""))}
-        placeholder="4-digit PIN"
-        className="w-24 rounded-md bg-neutral-950 border border-neutral-700 text-black text-sm px-2 py-1.5"
-      />
-      <button
-        type="button"
-        disabled={pending || pin.length !== 4}
-        onClick={() => {
-          startTransition(async () => {
-            const result = await resetPinAction(userId, pin);
-            setMessage(result.error ?? null);
-            if (!result.error) {
-              setPin("");
-              setOpen(false);
-            }
-          });
-        }}
-        className="text-sm px-3 py-1.5 rounded-md bg-orange-600 hover:bg-orange-500 disabled:opacity-60 text-white font-medium"
-      >
-        Save
-      </button>
-      <button
-        type="button"
-        onClick={() => {
-          setOpen(false);
-          setMessage(null);
-        }}
-        className="text-sm text-neutral-500 hover:text-neutral-300"
-      >
-        Cancel
-      </button>
-      {message && <span className="text-xs text-red-400">{message}</span>}
     </div>
   );
 }
